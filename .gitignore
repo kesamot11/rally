@@ -1,0 +1,11 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local SQLite database (contains real user data once the app runs)
+rally.db
+*.db
+
+# OS
+.DS_Store
