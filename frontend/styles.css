@@ -399,6 +399,18 @@ a { color: inherit; }
   color: var(--accent);
 }
 
+.auth-switch {
+  margin-top: 1.4rem;
+  font-size: 0.88rem;
+  color: var(--text-muted);
+}
+.auth-switch a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+.auth-switch a:hover { text-decoration: underline; }
+
 .auth-form[hidden] {
   display: none;
 }
@@ -591,6 +603,9 @@ input:focus, select:focus {
 .badge-pending { background: var(--bg-elevated); color: var(--text-muted); border: 1px solid var(--border); }
 .badge-confirmed, .badge-auto_confirmed { background: var(--success-soft); color: var(--success); }
 .badge-voided { background: var(--danger-soft); color: var(--danger); }
+.badge-fixture-scheduled { background: var(--bg-elevated); color: var(--text-muted); border: 1px solid var(--border); }
+.badge-fixture-played { background: var(--success-soft); color: var(--success); }
+.badge-fixture-walkover_a, .badge-fixture-walkover_b, .badge-fixture-walkover_both { background: var(--danger-soft); color: var(--danger); }
 
 .match-meta {
   font-size: 0.76rem;
@@ -677,6 +692,39 @@ input:focus, select:focus {
   color: var(--text-muted);
   text-align: right;
   min-width: 5.5rem;
+}
+
+/* -------------------- league -------------------- */
+
+.league-standing-record {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  text-align: right;
+  min-width: 7.5rem;
+}
+
+.reschedule-proposal {
+  margin: 0.5rem 0;
+  padding: 0.6rem 0.7rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.reschedule-proposal .form-hint { margin: 0; }
+
+.reschedule-slot-list {
+  max-height: 320px;
+  overflow-y: auto;
+  margin: 1rem 0;
+}
+
+.reschedule-slot-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* -------------------- modal -------------------- */
@@ -1106,6 +1154,12 @@ legend { font-size: 0.8rem; font-weight: 500; color: var(--text-muted); padding:
   background: var(--success);
 }
 .sport-toggle-switch:disabled { opacity: 0.5; cursor: default; }
+
+.court-count-input {
+  width: 4.5rem;
+  flex: none;
+  text-align: center;
+}
 
 .connection-modal {
   max-width: 380px;

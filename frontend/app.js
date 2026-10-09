@@ -4,6 +4,7 @@ const THEME_KEY = "rally_theme";
 const LANG_KEY = "rally_lang";
 
 const SPORTS = ["squash", "badminton", "table_tennis"];
+const FEATURES = ["ladder", "matchmaking", "league"];
 
 // Icons from Material Design Icons (Pictogrammers), Apache-2.0: https://github.com/Templarian/MaterialDesign
 const SPORT_ICONS = {
@@ -18,6 +19,7 @@ const TRANSLATIONS = {
   en: {
     nav_dashboard: "Dashboard",
     nav_ladder: "Ladder",
+    nav_league: "League",
     nav_history: "History",
     nav_settings: "Settings",
     theme_light: "Light",
@@ -28,6 +30,8 @@ const TRANSLATIONS = {
     tab_login: "Log in",
     tab_join_venue: "Join a venue",
     tab_new_venue: "Register a venue",
+    auth_switch_to_club: "Running a club? Log in or register your venue here.",
+    auth_switch_to_players: "Just here to play? Player log in here.",
     label_email: "Email",
     label_password: "Password",
     label_name: "Name",
@@ -46,6 +50,12 @@ const TRANSLATIONS = {
     settings_eyebrow: "Venue admin",
     settings_sports_title: "Sports offered",
     settings_sports_sub: "Players can only log matches, join the ladder, or look for a game in sports you enable here.",
+    settings_features_title: "Systems",
+    settings_features_sub: "Turn off any of these to hide them from players entirely. Logging and confirming matches always works.",
+    feature_ladder: "Ladder (Elo rating)",
+    feature_matchmaking: "Matchmaking (swipe to find a game)",
+    feature_league: "League seasons",
+    toast_features_updated: "Systems updated.",
     toast_sports_updated: "Sports updated.",
     error_need_one_sport: "At least one sport must stay enabled.",
     choose_venue_hint: "That email is registered at more than one venue. Pick one:",
@@ -133,10 +143,66 @@ const TRANSLATIONS = {
     connection_headline: "You matched with {name}!",
     connection_hint: "Reach out and go play a {sport} game.",
     toast_connected: "You matched with {name}!",
+    league_eyebrow: "Groups & fixtures",
+    league_title: "League",
+    league_participation_title: "Play in the league",
+    league_participation_off: "You are not signed up for the next season in this sport. No prior match is needed.",
+    league_participation_on: "You are signed up for the next season in this sport. Changes do not affect a season already running.",
+    btn_league_join: "I want to play the league",
+    btn_league_leave: "Withdraw from next season",
+    toast_league_joined: "You're signed up for the next league season.",
+    toast_league_left: "You withdrew from the next league season.",
+    league_no_season: "No league season is running for this sport right now.",
+    league_standings_sub: "Sorted by league rating.",
+    league_fixtures_title: "Your fixtures",
+    league_format_note: "Best of {n} — first to {needed} sets wins.",
+    league_other_groups_title: "Other groups",
+    league_not_in_group: "You're not in a group this season.",
+    league_group_label: "Group {name}",
+    league_record: "{won}W {lost}L · {played} played",
+    league_no_fixtures: "No fixtures.",
+    league_no_other_groups: "No other groups.",
+    fixture_status_scheduled: "Scheduled",
+    fixture_status_played: "Played",
+    fixture_status_walkover_a: "Walkover",
+    fixture_status_walkover_b: "Walkover",
+    fixture_status_walkover_both: "Double walkover",
+    label_court_n: "Court {n}",
+    btn_request_new_time: "Request new time",
+    btn_decline: "Decline",
+    btn_back_to_my_group: "Back to my group",
+    reschedule_incoming: "{name} proposed a new time:",
+    reschedule_pending_sent: "Waiting on your opponent to respond to your proposed times.",
+    reschedule_modal_title: "Propose a new time",
+    reschedule_modal_hint: "Pick up to 3 times. Your opponent accepts one or declines them all.",
+    reschedule_no_slots: "No free slots in the remaining season window.",
+    btn_propose_times: "Propose times",
+    error_select_slot: "Pick at least one time.",
+    toast_reschedule_proposed: "New times proposed.",
+    toast_reschedule_accepted: "Time updated.",
+    toast_reschedule_declined: "Request declined.",
+    settings_scheduling_title: "Court scheduling",
+    settings_scheduling_sub: "Used to lay out league fixtures across courts and opening hours.",
+    label_open_time: "Opens",
+    label_close_time: "Closes",
+    label_slot_minutes: "Slot length (minutes)",
+    btn_save_scheduling: "Save",
+    toast_scheduling_updated: "Scheduling updated.",
+    settings_league_title: "Start a league season",
+    settings_league_sub: "Groups players signed up for this sport by rating (max 8 per group) and schedules an all-play-all fixture list.",
+    label_season_ends: "Season ends",
+    label_format_sets: "Format (best of)",
+    btn_preview_season: "Preview",
+    btn_start_season: "Start season",
+    error_season_missing_fields: "Pick a sport and an end date.",
+    season_preview_summary: "{eligible} signed-up players → {groups} group(s), {fixtures} fixtures.",
+    season_preview_infeasible: "Not enough court time for {slots} slots. Widen opening hours, add courts, or push the end date out.",
+    toast_season_started: "Season started.",
   },
   cs: {
     nav_dashboard: "Přehled",
     nav_ladder: "Žebříček",
+    nav_league: "Liga",
     nav_history: "Historie",
     nav_settings: "Nastavení",
     theme_light: "Světlý",
@@ -147,6 +213,8 @@ const TRANSLATIONS = {
     tab_login: "Přihlásit se",
     tab_join_venue: "Připojit se ke klubu",
     tab_new_venue: "Zaregistrovat klub",
+    auth_switch_to_club: "Provozuješ klub? Přihlas se nebo ho zaregistruj tady.",
+    auth_switch_to_players: "Jen chceš hrát? Přihlášení pro hráče tady.",
     label_email: "E-mail",
     label_password: "Heslo",
     label_name: "Jméno",
@@ -165,6 +233,12 @@ const TRANSLATIONS = {
     settings_eyebrow: "Správa klubu",
     settings_sports_title: "Nabízené sporty",
     settings_sports_sub: "Hráči mohou zapisovat zápasy, sledovat žebříček a hledat spoluhráče jen ve sportech, které tu povolíš.",
+    settings_features_title: "Funkce",
+    settings_features_sub: "Kteroukoli z nich můžeš hráčům úplně skrýt. Zapisování a potvrzování zápasů funguje vždy.",
+    feature_ladder: "Žebříček (Elo hodnocení)",
+    feature_matchmaking: "Hledání spoluhráče (swipe)",
+    feature_league: "Ligové sezóny",
+    toast_features_updated: "Funkce aktualizovány.",
     toast_sports_updated: "Sporty aktualizovány.",
     error_need_one_sport: "Aspoň jeden sport musí zůstat povolený.",
     choose_venue_hint: "Tento e-mail je registrovaný u více klubů. Vyber jeden:",
@@ -252,6 +326,61 @@ const TRANSLATIONS = {
     connection_headline: "Spojil/a ses s {name}!",
     connection_hint: "Ozvi se a jděte si zahrát {sport}.",
     toast_connected: "Spojil/a ses s {name}!",
+    league_eyebrow: "Skupiny a zápasy",
+    league_title: "Liga",
+    league_participation_title: "Účast v lize",
+    league_participation_off: "Na příští sezónu v tomto sportu nejsi přihlášený/á. Předchozí zápas není potřeba.",
+    league_participation_on: "Na příští sezónu v tomto sportu jsi přihlášený/á. Změna neovlivní už běžící sezónu.",
+    btn_league_join: "Chci hrát ligu",
+    btn_league_leave: "Odhlásit se z příští sezóny",
+    toast_league_joined: "Jsi přihlášený/á do příští ligové sezóny.",
+    toast_league_left: "Odhlásil/a ses z příští ligové sezóny.",
+    league_no_season: "Pro tento sport aktuálně neběží žádná liga.",
+    league_standings_sub: "Seřazeno podle ligového hodnocení.",
+    league_fixtures_title: "Tvoje zápasy",
+    league_format_note: "Na {n} setů — vítězí ten, kdo první získá {needed} vyhraných setů.",
+    league_other_groups_title: "Ostatní skupiny",
+    league_not_in_group: "V této sezóně nejsi v žádné skupině.",
+    league_group_label: "Skupina {name}",
+    league_record: "{won}V {lost}P · {played} odehráno",
+    league_no_fixtures: "Žádné zápasy.",
+    league_no_other_groups: "Žádné další skupiny.",
+    fixture_status_scheduled: "Naplánováno",
+    fixture_status_played: "Odehráno",
+    fixture_status_walkover_a: "Kontumace",
+    fixture_status_walkover_b: "Kontumace",
+    fixture_status_walkover_both: "Oboustranná kontumace",
+    label_court_n: "Kurt {n}",
+    btn_request_new_time: "Navrhnout jiný čas",
+    btn_decline: "Odmítnout",
+    btn_back_to_my_group: "Zpět na moji skupinu",
+    reschedule_incoming: "{name} navrhl/a nový čas:",
+    reschedule_pending_sent: "Čeká se, až soupeř zareaguje na navržené časy.",
+    reschedule_modal_title: "Navrhnout nový čas",
+    reschedule_modal_hint: "Vyber až 3 časy. Soupeř jeden přijme, nebo všechny odmítne.",
+    reschedule_no_slots: "Ve zbytku sezóny nejsou žádné volné termíny.",
+    btn_propose_times: "Navrhnout časy",
+    error_select_slot: "Vyber alespoň jeden čas.",
+    toast_reschedule_proposed: "Nové časy navrženy.",
+    toast_reschedule_accepted: "Čas aktualizován.",
+    toast_reschedule_declined: "Žádost odmítnuta.",
+    settings_scheduling_title: "Rozvrh kurtů",
+    settings_scheduling_sub: "Používá se pro rozvržení ligových zápasů na kurty a otevírací dobu.",
+    label_open_time: "Otevírá",
+    label_close_time: "Zavírá",
+    label_slot_minutes: "Délka termínu (minuty)",
+    btn_save_scheduling: "Uložit",
+    toast_scheduling_updated: "Rozvrh aktualizován.",
+    settings_league_title: "Zahájit ligovou sezónu",
+    settings_league_sub: "Rozdělí přihlášené hráče tohoto sportu podle hodnocení do skupin (max. 8 na skupinu) a naplánuje zápasy každý s každým.",
+    label_season_ends: "Konec sezóny",
+    label_format_sets: "Formát (na kolik vítězných setů)",
+    btn_preview_season: "Náhled",
+    btn_start_season: "Zahájit sezónu",
+    error_season_missing_fields: "Vyber sport a datum konce.",
+    season_preview_summary: "{eligible} přihlášených hráčů → {groups} skupina/y, {fixtures} zápasů.",
+    season_preview_infeasible: "Nedostatek času na kurtech pro {slots} termínů. Rozšiř otevírací dobu, přidej kurty, nebo posuň konec sezóny.",
+    toast_season_started: "Sezóna zahájena.",
   },
 };
 
@@ -275,8 +404,22 @@ const ERROR_TRANSLATIONS_CS = {
   "Venue not found": "Klub nenalezen",
   "Only a venue admin can change this": "Toto může změnit jen admin klubu",
   "Sport not offered at this venue": "Tento klub tento sport nenabízí",
+  "This feature isn't enabled at this venue": "Tato funkce není v tomto klubu zapnutá",
   "You've already registered at this venue": "U tohoto klubu už jsi zaregistrovaný/á",
   "A venue with this name already exists": "Klub s tímto názvem už existuje",
+  "A league season is already active for this sport": "Pro tento sport už běží aktivní liga",
+  "Need at least 2 players signed up for league to start a season": "Pro zahájení sezóny musí být přihlášení alespoň 2 hráči",
+  "ends_at must be in the future": "Konec sezóny musí být v budoucnosti",
+  "Invalid ends_at": "Neplatné datum konce sezóny",
+  "Group not found": "Skupina nenalezena",
+  "Season not found": "Sezóna nenalezena",
+  "Fixture not found": "Zápas žebříčku nenalezen",
+  "Only a fixture participant can request a reschedule": "Přesun může navrhnout jen účastník zápasu",
+  "A reschedule request is already pending for this fixture": "Pro tento zápas už čeká žádost o přesun",
+  "Reschedule request not found": "Žádost o přesun nenalezena",
+  "Only the other player can respond to this request": "Na tuto žádost může reagovat jen druhý hráč",
+  "accepted_slot must be one of the proposed slots": "Vybraný čas musí být jeden z navržených",
+  "Court count must be at least 1": "Počet kurtů musí být alespoň 1",
 };
 
 const MATCH_ALREADY_RE = /^Match is already (\w+), no longer awaiting response$/;
@@ -286,12 +429,35 @@ const MATCH_STATUS_CS = {
   voided: "zrušený",
 };
 
+const FIXTURE_ALREADY_RE = /^Fixture is already (\w+)$/;
+const SEASON_ALREADY_RE = /^Season is already (\w+)$/;
+const RESCHEDULE_ALREADY_RE = /^Reschedule request is already (\w+)$/;
+const LEAGUE_FORMAT_RE = /^This league season is best of (\d+): report sets until one side reaches (\d+) set wins$/;
+const LEAGUE_CAPACITY_RE = /^Not enough court time in the season window for (\d+) fixtures \((\d+) slots available\)\. Widen opening hours, add courts, or extend the end date\.$/;
+const LEAGUE_STATUS_CS = {
+  played: "odehraný", walkover_a: "kontumovaný", walkover_b: "kontumovaný", walkover_both: "oboustranně kontumovaný",
+  finished: "ukončená", accepted: "přijatá", declined: "zamítnutá",
+};
+
 function translateApiError(message) {
   if (state.lang !== "cs") return message;
   const already = message.match(MATCH_ALREADY_RE);
   if (already) {
     const status = MATCH_STATUS_CS[already[1]] || already[1];
     return `Zápas je už ${status}, na odpověď už nečeká`;
+  }
+  const fixtureAlready = message.match(FIXTURE_ALREADY_RE);
+  if (fixtureAlready) return `Tento zápas žebříčku je už ${LEAGUE_STATUS_CS[fixtureAlready[1]] || fixtureAlready[1]}`;
+  const seasonAlready = message.match(SEASON_ALREADY_RE);
+  if (seasonAlready) return `Sezóna je už ${LEAGUE_STATUS_CS[seasonAlready[1]] || seasonAlready[1]}`;
+  const rescheduleAlready = message.match(RESCHEDULE_ALREADY_RE);
+  if (rescheduleAlready) return `Žádost o přesun je už ${LEAGUE_STATUS_CS[rescheduleAlready[1]] || rescheduleAlready[1]}`;
+  const leagueFormat = message.match(LEAGUE_FORMAT_RE);
+  if (leagueFormat) return `Tato liga se hraje na ${leagueFormat[1]} setů: zapisuj sety, dokud jedna strana nedosáhne ${leagueFormat[2]} vyhraných setů`;
+  const leagueCapacity = message.match(LEAGUE_CAPACITY_RE);
+  if (leagueCapacity) {
+    return `Na sezónu není dost času na kurtech pro ${leagueCapacity[1]} zápasů (k dispozici je ${leagueCapacity[2]} termínů). ` +
+      "Rozšiř otevírací dobu, přidej kurty, nebo posuň konec sezóny.";
   }
   return ERROR_TRANSLATIONS_CS[message] || message;
 }
@@ -340,7 +506,7 @@ const state = {
   token: localStorage.getItem(TOKEN_KEY) || null,
   me: null,
   usersById: new Map(),
-  view: "auth",
+  view: "auth-players",
   ladderSport: "squash",
   historySport: "",
   lang: detectInitialLang(),
@@ -348,6 +514,11 @@ const state = {
   swipeSport: null,
   swipeCandidates: [],
   venue: null,
+  leagueSport: "squash",
+  leagueParticipation: null, // sports opted into for future seasons
+  league: null, // current LeagueCurrentOut payload for leagueSport
+  leagueViewingGroupId: null, // when browsing a group other than your own
+  leagueRescheduleFixtureId: null, // fixture currently open in the reschedule modal
 };
 
 // ---------------------------------------------------------------- api ----
@@ -450,7 +621,9 @@ function setLang(lang) {
   if (state.view === "dashboard") loadDashboard();
   if (state.view === "play") loadPlayView();
   if (state.view === "ladder") loadLadder(state.ladderSport);
+  if (state.view === "league") loadLeagueView();
   if (state.view === "history") loadHistory(state.historySport);
+  if (state.view === "settings") loadSettingsView();
 }
 
 function updateLangSwitch() {
@@ -482,10 +655,11 @@ function wireSportPicker() {
   });
 }
 
-function renderSportPicker() {
+function renderSportPicker(activeSport) {
   const box = document.getElementById("sport-picker");
+  const active = activeSport || state.venue.enabled_sports[0];
   box.innerHTML = state.venue.enabled_sports
-    .map((sport, i) => `<button type="button" class="${i === 0 ? "active" : ""}" data-sport="${sport}"><span data-i18n="sport_${sport}">${t("sport_" + sport)}</span></button>`)
+    .map((sport) => `<button type="button" class="${sport === active ? "active" : ""}" data-sport="${sport}"><span data-i18n="sport_${sport}">${t("sport_" + sport)}</span></button>`)
     .join("");
   decorateSportButtons();
 }
@@ -496,6 +670,12 @@ function renderVenueSportTabs() {
     .map((sport, i) => `<button class="sport-tab${i === 0 ? " active" : ""}" data-sport="${sport}"><span data-i18n="sport_${sport}">${t("sport_" + sport)}</span></button>`)
     .join("");
   state.ladderSport = state.venue.enabled_sports[0] || "";
+
+  const leagueBox = document.getElementById("league-tabs");
+  leagueBox.innerHTML = state.venue.enabled_sports
+    .map((sport, i) => `<button class="sport-tab${i === 0 ? " active" : ""}" data-sport="${sport}"><span data-i18n="sport_${sport}">${t("sport_" + sport)}</span></button>`)
+    .join("");
+  state.leagueSport = state.venue.enabled_sports[0] || "";
 
   const historyBox = document.getElementById("history-filters");
   historyBox.innerHTML =
@@ -561,6 +741,7 @@ function setView(name) {
   if (name === "dashboard") loadDashboard();
   if (name === "play") loadPlayView();
   if (name === "ladder") loadLadder(state.ladderSport);
+  if (name === "league") loadLeagueView();
   if (name === "history") loadHistory(state.historySport);
   if (name === "settings") loadSettingsView();
 }
@@ -568,11 +749,16 @@ function setView(name) {
 function routeFromHash() {
   const hash = (location.hash || "#dashboard").replace("#", "");
   if (!state.me) {
-    setView("auth");
+    setView(hash === "auth-club" ? "auth-club" : "auth-players");
     return;
   }
-  const valid = ["dashboard", "play", "ladder", "history", "settings"].includes(hash) ? hash : "dashboard";
+  const valid = ["dashboard", "play", "ladder", "league", "history", "settings"].includes(hash) ? hash : "dashboard";
   if (valid === "settings" && state.me.role !== "admin") {
+    setView("dashboard");
+    return;
+  }
+  const featureByView = { play: "matchmaking", ladder: "ladder", league: "league" };
+  if (featureByView[valid] && !state.venue.enabled_features.includes(featureByView[valid])) {
     setView("dashboard");
     return;
   }
@@ -593,7 +779,7 @@ function renderTopbar() {
       <span class="user-chip">${escapeHtml(state.me.name)}</span>
       <button class="btn btn-ghost btn-small" id="btn-logout">${t("btn_logout")}</button>
     `;
-    document.getElementById("btn-log-match").addEventListener("click", openMatchModal);
+    document.getElementById("btn-log-match").addEventListener("click", () => openMatchModal());
     document.getElementById("btn-logout").addEventListener("click", logout);
   } else {
     nav.hidden = true;
@@ -626,6 +812,12 @@ async function bootstrap() {
   wireHistoryFilters();
   wireSwipeButtons();
   wireConnectionModal();
+  wireLeagueTabs();
+  wireLeagueFixtureActions();
+  wireLeagueOtherGroups();
+  wireRescheduleModal();
+  wireSchedulingForm();
+  wireLeagueSeasonForm();
 
   if (state.token) {
     try {
@@ -641,25 +833,29 @@ async function bootstrap() {
     }
   }
   renderTopbar();
-  setView("auth");
+  routeFromHash();
 }
 
 function wireTabSwitcher() {
-  document.querySelectorAll(".tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      document.querySelectorAll(".auth-card form").forEach((form) => {
-        form.hidden = form.id !== `form-${btn.dataset.tab}`;
+  document.querySelectorAll(".tabs").forEach((tabGroup) => {
+    const card = tabGroup.closest(".auth-card");
+    tabGroup.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        tabGroup.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        card.querySelectorAll(".auth-form").forEach((form) => {
+          form.hidden = form.id !== `form-${btn.dataset.tab}`;
+        });
       });
     });
   });
 }
 
 let pendingLoginCredentials = null;
+let pendingLoginContext = null;
 
-function renderLoginVenueChoice(venues) {
-  const box = document.getElementById("login-venue-choice");
+function renderLoginVenueChoice(venues, choiceId) {
+  const box = document.getElementById(choiceId);
   box.innerHTML =
     `<p class="form-hint">${t("choose_venue_hint")}</p>` +
     venues.map((v) => `<button type="button" class="btn btn-ghost btn-small" data-venue-id="${v.id}">${escapeHtml(v.name)}</button>`).join("");
@@ -669,15 +865,17 @@ function renderLoginVenueChoice(venues) {
   box.hidden = false;
 }
 
-function hideLoginVenueChoice() {
-  const box = document.getElementById("login-venue-choice");
+function hideLoginVenueChoice(choiceId) {
+  const box = document.getElementById(choiceId);
   box.hidden = true;
   box.innerHTML = "";
   pendingLoginCredentials = null;
+  pendingLoginContext = null;
 }
 
 async function finishLoginWithVenue(venueId) {
-  const errEl = document.getElementById("login-error");
+  const { errorId, choiceId } = pendingLoginContext;
+  const errEl = document.getElementById(errorId);
   errEl.textContent = "";
   try {
     const data = await api("/auth/login", {
@@ -685,17 +883,17 @@ async function finishLoginWithVenue(venueId) {
       auth: false,
       body: { ...pendingLoginCredentials, venue_id: venueId },
     });
-    hideLoginVenueChoice();
+    hideLoginVenueChoice(choiceId);
     await afterLogin(data.token);
   } catch (err) {
     errEl.textContent = translateApiError(err.message);
   }
 }
 
-function wireAuthForms() {
-  document.getElementById("form-login").addEventListener("submit", async (e) => {
+function wireLoginForm(formId, errorId, choiceId) {
+  document.getElementById(formId).addEventListener("submit", async (e) => {
     e.preventDefault();
-    const errEl = document.getElementById("login-error");
+    const errEl = document.getElementById(errorId);
     errEl.textContent = "";
     const fd = new FormData(e.target);
     const email = fd.get("email");
@@ -704,15 +902,21 @@ function wireAuthForms() {
       const data = await api("/auth/login", { method: "POST", auth: false, body: { email, password } });
       if (data.choose_venue) {
         pendingLoginCredentials = { email, password };
-        renderLoginVenueChoice(data.venues);
+        pendingLoginContext = { errorId, choiceId };
+        renderLoginVenueChoice(data.venues, choiceId);
         return;
       }
-      hideLoginVenueChoice();
+      hideLoginVenueChoice(choiceId);
       await afterLogin(data.token);
     } catch (err) {
       errEl.textContent = translateApiError(err.message);
     }
   });
+}
+
+function wireAuthForms() {
+  wireLoginForm("form-login-players", "login-error-players", "login-venue-choice-players");
+  wireLoginForm("form-login-club", "login-error-club", "login-venue-choice-club");
 
   document.getElementById("form-join").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -791,6 +995,9 @@ async function afterLogin(token) {
 async function loadVenue() {
   state.venue = await api("/venue");
   document.getElementById("nav-settings-link").hidden = state.me.role !== "admin";
+  document.querySelectorAll("#nav-authed a[data-feature]").forEach((a) => {
+    a.hidden = !state.venue.enabled_features.includes(a.dataset.feature);
+  });
   renderVenueSportTabs();
 }
 
@@ -799,7 +1006,7 @@ function logout() {
   state.me = null;
   localStorage.removeItem(TOKEN_KEY);
   renderTopbar();
-  setView("auth");
+  routeFromHash();
 }
 
 async function loadUsers() {
@@ -828,6 +1035,12 @@ async function loadDashboard() {
 
 function renderRatingCards() {
   const container = document.getElementById("rating-cards");
+  if (!state.venue.enabled_features.includes("ladder")) {
+    container.hidden = true;
+    container.innerHTML = "";
+    return;
+  }
+  container.hidden = false;
   const existing = new Map(
     [...container.children].map((el) => [el.dataset.sport, parseFloat(el.querySelector(".rating-number").textContent) || 1500])
   );
@@ -971,6 +1184,356 @@ async function loadLadder(sport) {
     )
     .join("");
   observeReveals();
+}
+
+// --------------------------------------------------------------- league --
+
+function wireLeagueTabs() {
+  document.getElementById("league-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest(".sport-tab");
+    if (!btn) return;
+    document.querySelectorAll("#league-tabs .sport-tab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.leagueSport = btn.dataset.sport;
+    loadLeagueView();
+  });
+  document.getElementById("btn-league-participation").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const sport = state.leagueSport;
+    const joined = state.leagueParticipation.includes(sport);
+    btn.disabled = true;
+    try {
+      await api(`/league/participation/${sport}`, { method: joined ? "DELETE" : "POST" });
+      state.leagueParticipation = joined
+        ? state.leagueParticipation.filter((item) => item !== sport)
+        : [...state.leagueParticipation, sport];
+      renderLeagueParticipation();
+      toast(t(joined ? "toast_league_left" : "toast_league_joined"));
+    } catch (err) {
+      toast(translateApiError(err.message), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+async function loadLeagueView() {
+  state.leagueViewingGroupId = null;
+  try {
+    const [league, participation] = await Promise.all([
+      api(`/league/current?sport=${state.leagueSport}`),
+      api("/league/participation/me"),
+    ]);
+    state.league = league;
+    state.leagueParticipation = participation;
+  } catch (err) {
+    toast(translateApiError(err.message), "error");
+    return;
+  }
+  renderLeagueView();
+}
+
+function renderLeagueParticipation() {
+  const joined = state.leagueParticipation?.includes(state.leagueSport);
+  document.getElementById("league-participation-status").textContent = t(joined ? "league_participation_on" : "league_participation_off");
+  const btn = document.getElementById("btn-league-participation");
+  btn.textContent = t(joined ? "btn_league_leave" : "btn_league_join");
+  btn.disabled = state.leagueParticipation === null;
+}
+
+function renderLeagueView() {
+  renderLeagueParticipation();
+  const league = state.league;
+  const noSeasonEl = document.getElementById("league-no-season");
+  const contentEl = document.getElementById("league-content");
+  if (!league || !league.season) {
+    noSeasonEl.hidden = false;
+    contentEl.hidden = true;
+    observeReveals();
+    return;
+  }
+  noSeasonEl.hidden = true;
+  contentEl.hidden = false;
+
+  const formatSets = league.season.format_sets;
+  document.getElementById("league-fixtures-format").textContent = t("league_format_note", {
+    n: formatSets, needed: Math.floor((formatSets + 1) / 2),
+  });
+  renderCurrentLeagueGroupPanel();
+  const fixturesEl = document.getElementById("league-fixtures-list");
+  if (league.group) {
+    renderLeagueFixtures(league.my_fixtures);
+  } else {
+    fixturesEl.innerHTML = `<p class="empty">${t("league_not_in_group")}</p>`;
+  }
+  renderLeagueOtherGroups(league.other_groups);
+  observeReveals();
+}
+
+function renderGroupPanel(name, standings, showBackLink) {
+  const nameEl = document.getElementById("league-group-name");
+  nameEl.innerHTML = showBackLink
+    ? `${escapeHtml(name)} <button type="button" class="btn btn-ghost btn-small" id="btn-back-to-my-group">${t("btn_back_to_my_group")}</button>`
+    : escapeHtml(name);
+  if (showBackLink) {
+    document.getElementById("btn-back-to-my-group").addEventListener("click", () => {
+      state.leagueViewingGroupId = null;
+      renderCurrentLeagueGroupPanel();
+    });
+  }
+  renderLeagueStandings(standings);
+}
+
+function renderCurrentLeagueGroupPanel() {
+  const league = state.league;
+  if (league.group) {
+    renderGroupPanel(t("league_group_label", { name: league.group.name }), league.group.standings, false);
+  } else {
+    document.getElementById("league-group-name").textContent = t("league_not_in_group");
+    document.getElementById("league-standings-list").innerHTML = "";
+  }
+}
+
+async function viewLeagueGroup(groupId) {
+  const league = state.league;
+  if (!league) return;
+  if (league.group && groupId === league.group.id) {
+    state.leagueViewingGroupId = null;
+    renderCurrentLeagueGroupPanel();
+    return;
+  }
+  try {
+    const group = await api(`/league/groups/${groupId}`);
+    state.leagueViewingGroupId = groupId;
+    renderGroupPanel(t("league_group_label", { name: group.name }), group.standings, true);
+  } catch (err) {
+    toast(translateApiError(err.message), "error");
+  }
+}
+
+function renderLeagueStandings(standings) {
+  const el = document.getElementById("league-standings-list");
+  if (!standings.length) {
+    el.innerHTML = `<p class="empty">${t("empty_ladder")}</p>`;
+    return;
+  }
+  el.innerHTML = standings
+    .map(
+      (r, i) => `
+      <div class="ladder-row league-standings-row reveal reveal-stagger" style="--stagger-index:${i}">
+        <div class="ladder-rank">${r.rank}</div>
+        <div class="ladder-name">${escapeHtml(r.name)}${r.user_id === state.me?.id ? t("you_suffix") : ""}</div>
+        <div class="ladder-rating">${Math.round(r.rating)}</div>
+        <div class="league-standing-record">${t("league_record", { won: r.won, lost: r.lost, played: r.played })}</div>
+      </div>
+    `
+    )
+    .join("");
+  observeReveals();
+}
+
+function fixtureOpponent(fixture) {
+  const isA = fixture.player_a_id === state.me.id;
+  return {
+    id: isA ? fixture.player_b_id : fixture.player_a_id,
+    name: isA ? fixture.player_b_name : fixture.player_a_name,
+  };
+}
+
+function renderLeagueFixtures(fixtures) {
+  const el = document.getElementById("league-fixtures-list");
+  if (!fixtures.length) {
+    el.innerHTML = `<p class="empty">${t("league_no_fixtures")}</p>`;
+    return;
+  }
+  el.innerHTML = fixtures
+    .map((f, i) => {
+      const opp = fixtureOpponent(f);
+      let extra = "";
+      let actions = "";
+      if (f.status === "scheduled") {
+        const incoming = f.pending_reschedule && f.pending_reschedule.requester_id !== state.me.id;
+        const mine = f.pending_reschedule && f.pending_reschedule.requester_id === state.me.id;
+        if (incoming) {
+          extra = `
+            <div class="reschedule-proposal">
+              <p class="form-hint">${t("reschedule_incoming", { name: escapeHtml(opp.name) })}</p>
+              ${f.pending_reschedule.proposed_slots
+                .map(
+                  (s) =>
+                    `<button type="button" class="btn btn-ghost btn-small" data-action="accept-reschedule" data-reschedule-id="${f.pending_reschedule.id}" data-slot="${encodeURIComponent(JSON.stringify(s))}">${formatDateTime(s.starts_at)} · ${t("label_court_n", { n: s.court })}</button>`
+                )
+                .join("")}
+              <button type="button" class="btn btn-ghost btn-small" data-action="decline-reschedule" data-reschedule-id="${f.pending_reschedule.id}">${t("btn_decline")}</button>
+            </div>`;
+        } else if (mine) {
+          extra = `<p class="form-hint">${t("reschedule_pending_sent")}</p>`;
+        }
+        actions = `
+          <button type="button" class="btn btn-primary btn-small" data-action="log-fixture" data-opponent-id="${opp.id}">${t("btn_log_match")}</button>
+          ${mine ? "" : `<button type="button" class="btn btn-ghost btn-small" data-action="request-reschedule" data-fixture-id="${f.id}">${t("btn_request_new_time")}</button>`}
+        `;
+      }
+      return `
+        <div class="match-card fixture-row reveal reveal-stagger" style="--stagger-index:${i % 12}">
+          <div class="match-card-top">
+            <span class="match-title">${escapeHtml(opp.name)}</span>
+            <span class="badge badge-fixture-${f.status}">${t("fixture_status_" + f.status)}</span>
+          </div>
+          <p class="match-meta">${formatDateTime(f.scheduled_at)} · ${t("label_court_n", { n: f.court })}</p>
+          ${extra}
+          <div class="match-actions">${actions}</div>
+        </div>
+      `;
+    })
+    .join("");
+  observeReveals();
+}
+
+function wireLeagueFixtureActions() {
+  document.getElementById("league-fixtures-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-action]");
+    if (!btn) return;
+    const action = btn.dataset.action;
+    if (action === "log-fixture") {
+      openMatchModal({ opponentId: Number(btn.dataset.opponentId), sport: state.leagueSport });
+    } else if (action === "request-reschedule") {
+      openRescheduleModal(Number(btn.dataset.fixtureId));
+    } else if (action === "accept-reschedule") {
+      const slot = JSON.parse(decodeURIComponent(btn.dataset.slot));
+      respondReschedule(Number(btn.dataset.rescheduleId), true, slot, btn);
+    } else if (action === "decline-reschedule") {
+      respondReschedule(Number(btn.dataset.rescheduleId), false, null, btn);
+    }
+  });
+}
+
+async function respondReschedule(rescheduleId, accept, slot, btn) {
+  btn.disabled = true;
+  try {
+    await api(`/league/reschedules/${rescheduleId}/respond`, {
+      method: "POST",
+      body: accept ? { accept: true, accepted_slot: slot } : { accept: false },
+    });
+    toast(accept ? t("toast_reschedule_accepted") : t("toast_reschedule_declined"));
+    loadLeagueView();
+  } catch (err) {
+    toast(translateApiError(err.message), "error");
+    btn.disabled = false;
+  }
+}
+
+function renderLeagueOtherGroups(groups) {
+  const el = document.getElementById("league-other-groups-list");
+  if (!groups.length) {
+    el.innerHTML = `<p class="empty">${t("league_no_other_groups")}</p>`;
+    return;
+  }
+  el.innerHTML = groups
+    .map((g) => `<button type="button" class="btn btn-ghost btn-small" data-group-id="${g.id}">${t("league_group_label", { name: g.name })}</button>`)
+    .join("");
+}
+
+function wireLeagueOtherGroups() {
+  document.getElementById("league-other-groups-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-group-id]");
+    if (!btn) return;
+    viewLeagueGroup(Number(btn.dataset.groupId));
+  });
+}
+
+let rescheduleSelectedSlots = [];
+
+function openRescheduleModal(fixtureId) {
+  state.leagueRescheduleFixtureId = fixtureId;
+  rescheduleSelectedSlots = [];
+  document.getElementById("reschedule-error").textContent = "";
+  const listEl = document.getElementById("reschedule-slot-list");
+  listEl.innerHTML = "";
+  const backdrop = document.getElementById("reschedule-modal-backdrop");
+  backdrop.hidden = false;
+  requestAnimationFrame(() => backdrop.classList.add("open"));
+  api(`/league/slots?season_id=${state.league.season.id}`)
+    .then((slots) => renderRescheduleSlots(slots.slice(0, 60)))
+    .catch((err) => {
+      listEl.innerHTML = `<p class="empty">${translateApiError(err.message)}</p>`;
+    });
+}
+
+function closeRescheduleModal() {
+  const backdrop = document.getElementById("reschedule-modal-backdrop");
+  backdrop.classList.remove("open");
+  setTimeout(() => (backdrop.hidden = true), 250);
+}
+
+function renderRescheduleSlots(slots) {
+  rescheduleSelectedSlots = [];
+  const listEl = document.getElementById("reschedule-slot-list");
+  if (!slots.length) {
+    listEl.innerHTML = `<p class="empty">${t("reschedule_no_slots")}</p>`;
+    return;
+  }
+  listEl.dataset.slots = JSON.stringify(slots);
+  listEl.innerHTML = slots
+    .map(
+      (s, i) =>
+        `<button type="button" class="btn btn-ghost btn-small reschedule-slot-btn" data-index="${i}">${formatDateTime(s.starts_at)} · ${t("label_court_n", { n: s.court })}</button>`
+    )
+    .join("");
+  listEl.querySelectorAll(".reschedule-slot-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.index);
+      const pos = rescheduleSelectedSlots.indexOf(idx);
+      if (pos >= 0) {
+        rescheduleSelectedSlots.splice(pos, 1);
+        btn.classList.remove("active");
+      } else if (rescheduleSelectedSlots.length < 3) {
+        rescheduleSelectedSlots.push(idx);
+        btn.classList.add("active");
+      }
+    });
+  });
+}
+
+async function submitReschedule() {
+  const errEl = document.getElementById("reschedule-error");
+  errEl.textContent = "";
+  if (!rescheduleSelectedSlots.length) {
+    errEl.textContent = t("error_select_slot");
+    return;
+  }
+  const allSlots = JSON.parse(document.getElementById("reschedule-slot-list").dataset.slots || "[]");
+  const proposed = rescheduleSelectedSlots.map((i) => allSlots[i]);
+  const btn = document.getElementById("btn-submit-reschedule");
+  btn.disabled = true;
+  try {
+    await api(`/league/fixtures/${state.leagueRescheduleFixtureId}/reschedule`, {
+      method: "POST",
+      body: { proposed_slots: proposed },
+    });
+    toast(t("toast_reschedule_proposed"));
+    closeRescheduleModal();
+    loadLeagueView();
+  } catch (err) {
+    errEl.textContent = translateApiError(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function wireRescheduleModal() {
+  document.getElementById("reschedule-modal-close").addEventListener("click", closeRescheduleModal);
+  document.getElementById("reschedule-modal-backdrop").addEventListener("click", (e) => {
+    if (e.target.id === "reschedule-modal-backdrop") closeRescheduleModal();
+  });
+  document.getElementById("btn-submit-reschedule").addEventListener("click", submitReschedule);
+}
+
+function formatDateTime(iso) {
+  const d = new Date(iso);
+  return d.toLocaleString(state.lang === "cs" ? "cs-CZ" : "en-US", {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
 }
 
 // ------------------------------------------------------------- history --
@@ -1247,6 +1810,10 @@ async function loadSettingsView() {
   }
   document.getElementById("settings-venue-location").textContent = parts.join(" | ");
   renderSettingsSports();
+  renderSettingsFeatures();
+  document.getElementById("settings-league-panels").hidden = !state.venue.enabled_features.includes("league");
+  renderSchedulingForm();
+  renderLeagueSeasonSportPicker();
 }
 
 function renderSettingsSports() {
@@ -1285,6 +1852,171 @@ async function toggleVenueSport(sport, btn) {
   } finally {
     btn.disabled = false;
   }
+}
+
+function renderSettingsFeatures() {
+  const el = document.getElementById("settings-features-list");
+  el.innerHTML = FEATURES.map((feature) => {
+    const on = state.venue.enabled_features.includes(feature);
+    return `
+      <div class="match-card sport-toggle-row">
+        <span class="sport-toggle-info">${t("feature_" + feature)}</span>
+        <button type="button" class="sport-toggle-switch${on ? " on" : ""}" data-feature="${feature}" aria-pressed="${on}"></button>
+      </div>
+    `;
+  }).join("");
+  el.querySelectorAll(".sport-toggle-switch").forEach((btn) => {
+    btn.addEventListener("click", () => toggleVenueFeature(btn.dataset.feature, btn));
+  });
+}
+
+async function toggleVenueFeature(feature, btn) {
+  const currentlyOn = state.venue.enabled_features.includes(feature);
+  const next = currentlyOn
+    ? state.venue.enabled_features.filter((f) => f !== feature)
+    : [...state.venue.enabled_features, feature];
+  btn.disabled = true;
+  try {
+    state.venue = await api("/venue/features", { method: "PATCH", body: { enabled_features: next } });
+    renderSettingsFeatures();
+    document.getElementById("settings-league-panels").hidden = !state.venue.enabled_features.includes("league");
+    document.querySelectorAll("#nav-authed a[data-feature]").forEach((a) => {
+      a.hidden = !state.venue.enabled_features.includes(a.dataset.feature);
+    });
+    toast(t("toast_features_updated"));
+  } catch (err) {
+    toast(translateApiError(err.message), "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderSchedulingForm() {
+  const form = document.getElementById("form-scheduling");
+  const countsEl = document.getElementById("scheduling-court-counts");
+  countsEl.innerHTML = SPORTS.map(
+    (sport) => `
+      <div class="match-card sport-toggle-row">
+        <span class="sport-toggle-info">${SPORT_ICONS[sport]}${t("sport_" + sport)}</span>
+        <input type="number" min="1" class="court-count-input" data-sport="${sport}" value="${state.venue.court_counts[sport]}" />
+      </div>
+    `
+  ).join("");
+  form.open_time.value = state.venue.open_time;
+  form.close_time.value = state.venue.close_time;
+  form.slot_minutes.value = state.venue.slot_minutes;
+}
+
+function wireSchedulingForm() {
+  document.getElementById("form-scheduling").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("scheduling-error");
+    errEl.textContent = "";
+    const fd = new FormData(e.target);
+    const courtCounts = {};
+    document.querySelectorAll("#scheduling-court-counts .court-count-input").forEach((input) => {
+      courtCounts[input.dataset.sport] = Number(input.value);
+    });
+    const submitBtn = e.target.querySelector("button[type=submit]");
+    submitBtn.disabled = true;
+    try {
+      const scheduling = await api("/venue/scheduling", {
+        method: "PATCH",
+        body: {
+          court_counts: courtCounts,
+          open_time: fd.get("open_time"),
+          close_time: fd.get("close_time"),
+          slot_minutes: Number(fd.get("slot_minutes")),
+        },
+      });
+      state.venue = { ...state.venue, ...scheduling };
+      toast(t("toast_scheduling_updated"));
+    } catch (err) {
+      errEl.textContent = translateApiError(err.message);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+}
+
+function renderLeagueSeasonSportPicker() {
+  const box = document.getElementById("league-season-sport-picker");
+  box.innerHTML = state.venue.enabled_sports
+    .map((sport, i) => `<button type="button" class="${i === 0 ? "active" : ""}" data-sport="${sport}"><span data-i18n="sport_${sport}">${t("sport_" + sport)}</span></button>`)
+    .join("");
+  decorateSportButtons();
+  hideSeasonPreview();
+}
+
+function hideSeasonPreview() {
+  document.getElementById("league-season-preview").hidden = true;
+  document.getElementById("btn-start-season").disabled = true;
+}
+
+function renderSeasonPreview(preview) {
+  const el = document.getElementById("league-season-preview");
+  el.hidden = false;
+  let summary = t("season_preview_summary", {
+    eligible: preview.eligible_count, groups: preview.group_sizes.length, fixtures: preview.fixture_count,
+  });
+  if (!preview.feasible) {
+    summary += " " + t("season_preview_infeasible", { slots: preview.slot_count });
+  }
+  el.textContent = summary;
+  document.getElementById("btn-start-season").disabled = !preview.feasible || preview.eligible_count < 2;
+}
+
+function wireLeagueSeasonForm() {
+  document.getElementById("league-season-sport-picker").addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    document.querySelectorAll("#league-season-sport-picker button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    hideSeasonPreview();
+  });
+
+  document.getElementById("btn-preview-season").addEventListener("click", async () => {
+    const errEl = document.getElementById("league-season-error");
+    errEl.textContent = "";
+    const sportBtn = document.querySelector("#league-season-sport-picker button.active");
+    const endsAtDate = document.querySelector('#form-league-season input[name="ends_at"]').value;
+    if (!sportBtn || !endsAtDate) {
+      errEl.textContent = t("error_season_missing_fields");
+      return;
+    }
+    const endsAtIso = new Date(`${endsAtDate}T23:59:59`).toISOString();
+    try {
+      const preview = await api(`/league/seasons/preview?sport=${sportBtn.dataset.sport}&ends_at=${encodeURIComponent(endsAtIso)}`);
+      renderSeasonPreview(preview);
+    } catch (err) {
+      errEl.textContent = translateApiError(err.message);
+      hideSeasonPreview();
+    }
+  });
+
+  document.getElementById("form-league-season").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("league-season-error");
+    errEl.textContent = "";
+    const fd = new FormData(e.target);
+    const sportBtn = document.querySelector("#league-season-sport-picker button.active");
+    const endsAtIso = new Date(`${fd.get("ends_at")}T23:59:59`).toISOString();
+    const submitBtn = document.getElementById("btn-start-season");
+    submitBtn.disabled = true;
+    try {
+      const season = await api("/league/seasons", {
+        method: "POST",
+        body: { sport: sportBtn.dataset.sport, ends_at: endsAtIso, format_sets: Number(fd.get("format_sets")) },
+      });
+      toast(t("toast_season_started"));
+      hideSeasonPreview();
+      e.target.reset();
+      if (state.leagueSport === season.sport) loadLeagueView();
+    } catch (err) {
+      errEl.textContent = translateApiError(err.message);
+      submitBtn.disabled = false;
+    }
+  });
 }
 
 // --------------------------------------------------------- venue picker --
@@ -1672,13 +2404,14 @@ function updateSetsButtons() {
   rows.querySelectorAll(".set-remove").forEach((btn) => (btn.disabled = rows.children.length <= 1));
 }
 
-function openMatchModal() {
+function openMatchModal(opts) {
   opponentCandidates = [...state.usersById.values()].filter((u) => u.id !== state.me.id).sort((a, b) => a.name.localeCompare(b.name));
   document.getElementById("match-error").textContent = "";
   document.getElementById("form-match").reset();
   document.getElementById("opponent-list").hidden = true;
-  renderSportPicker();
+  renderSportPicker(opts && opts.sport);
   resetSetsRows();
+  if (opts && opts.opponentId) selectOpponent(opts.opponentId);
   const backdrop = document.getElementById("modal-backdrop");
   backdrop.hidden = false;
   requestAnimationFrame(() => backdrop.classList.add("open"));
@@ -1724,6 +2457,7 @@ async function submitMatch(e) {
     toast(t("toast_logged"));
     closeMatchModal();
     if (state.view === "dashboard") loadDashboard();
+    if (state.view === "league") loadLeagueView();
   } catch (err) {
     errEl.textContent = translateApiError(err.message);
   } finally {

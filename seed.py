@@ -57,6 +57,12 @@ def create_players(conn, venue_id: int) -> list[int]:
         )
         user_id = cur.lastrowid
         rally.ensure_ratings_rows(conn, user_id)
+        if i < 12:
+            for sport in rally.SPORTS:
+                conn.execute(
+                    "INSERT INTO league_participation (user_id, sport) VALUES (?, ?)",
+                    (user_id, sport),
+                )
         ids.append(user_id)
     return ids
 

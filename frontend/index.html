@@ -25,8 +25,9 @@
     <a href="#dashboard" class="wordmark">Rally</a>
     <nav class="nav" id="nav-authed" hidden>
       <a href="#dashboard" data-view="dashboard" data-i18n="nav_dashboard">Dashboard</a>
-      <a href="#play" data-view="play" data-i18n="nav_play">Play</a>
-      <a href="#ladder" data-view="ladder" data-i18n="nav_ladder">Ladder</a>
+      <a href="#play" data-view="play" data-i18n="nav_play" data-feature="matchmaking">Play</a>
+      <a href="#ladder" data-view="ladder" data-i18n="nav_ladder" data-feature="ladder">Ladder</a>
+      <a href="#league" data-view="league" data-i18n="nav_league" data-feature="league">League</a>
       <a href="#history" data-view="history" data-i18n="nav_history">History</a>
       <a href="#settings" data-view="settings" data-i18n="nav_settings" id="nav-settings-link" hidden>Settings</a>
     </nav>
@@ -57,8 +58,8 @@
 
 <main id="app">
 
-  <!-- AUTH -->
-  <section id="view-auth" class="view">
+  <!-- AUTH: PLAYERS -->
+  <section id="view-auth-players" class="view">
     <div class="auth-wrap reveal">
       <p class="eyebrow" data-i18n="brand_tagline">A ladder for the venue</p>
       <h1 class="display" data-i18n="hero_title">Squash. Badminton. Table tennis.</h1>
@@ -66,22 +67,21 @@
 
       <div class="auth-card">
         <div class="tabs" role="tablist">
-          <button class="tab active" data-tab="login" role="tab" data-i18n="tab_login">Log in</button>
+          <button class="tab active" data-tab="login-players" role="tab" data-i18n="tab_login">Log in</button>
           <button class="tab" data-tab="join" role="tab" data-i18n="tab_join_venue">Join a venue</button>
-          <button class="tab" data-tab="newvenue" role="tab" data-i18n="tab_new_venue">Register a venue</button>
         </div>
 
-        <form id="form-login" class="auth-form">
+        <form id="form-login-players" class="auth-form">
           <label><span data-i18n="label_email">Email</span>
             <input type="email" name="email" required autocomplete="email" />
           </label>
           <label><span data-i18n="label_password">Password</span>
             <input type="password" name="password" required autocomplete="current-password" />
           </label>
-          <div id="login-venue-choice" class="card-list" hidden>
+          <div id="login-venue-choice-players" class="card-list" hidden>
             <p class="form-hint" data-i18n="choose_venue_hint">That email is registered at more than one venue. Pick one:</p>
           </div>
-          <p class="form-error" id="login-error"></p>
+          <p class="form-error" id="login-error-players"></p>
           <button type="submit" class="btn btn-primary" data-i18n="btn_login">Log in</button>
         </form>
 
@@ -109,6 +109,38 @@
           <p class="form-hint" data-i18n="phone_hint">Only shown to a player once you both match, so you can actually reach them.</p>
           <p class="form-error" id="join-error"></p>
           <button type="submit" class="btn btn-primary" data-i18n="btn_join_venue">Join</button>
+        </form>
+      </div>
+
+      <p class="auth-switch"><a href="#auth-club" data-i18n="auth_switch_to_club">Running a club? Log in or register your venue here.</a></p>
+    </div>
+  </section>
+
+  <!-- AUTH: CLUB -->
+  <section id="view-auth-club" class="view" hidden>
+    <div class="auth-wrap reveal">
+      <p class="eyebrow" data-i18n="brand_tagline">A ladder for the venue</p>
+      <h1 class="display" data-i18n="hero_title">Squash. Badminton. Table tennis.</h1>
+      <p class="lede" data-i18n="hero_lede">Log a result, your opponent taps to confirm, ratings move. If nobody responds in 24 hours it confirms itself. If someone disputes it, nothing changes.</p>
+
+      <div class="auth-card">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="login-club" role="tab" data-i18n="tab_login">Log in</button>
+          <button class="tab" data-tab="newvenue" role="tab" data-i18n="tab_new_venue">Register a venue</button>
+        </div>
+
+        <form id="form-login-club" class="auth-form">
+          <label><span data-i18n="label_email">Email</span>
+            <input type="email" name="email" required autocomplete="email" />
+          </label>
+          <label><span data-i18n="label_password">Password</span>
+            <input type="password" name="password" required autocomplete="current-password" />
+          </label>
+          <div id="login-venue-choice-club" class="card-list" hidden>
+            <p class="form-hint" data-i18n="choose_venue_hint">That email is registered at more than one venue. Pick one:</p>
+          </div>
+          <p class="form-error" id="login-error-club"></p>
+          <button type="submit" class="btn btn-primary" data-i18n="btn_login">Log in</button>
         </form>
 
         <form id="form-newvenue" class="auth-form" hidden>
@@ -142,6 +174,8 @@
           <button type="submit" class="btn btn-primary" data-i18n="btn_register_venue">Create venue</button>
         </form>
       </div>
+
+      <p class="auth-switch"><a href="#auth-players" data-i18n="auth_switch_to_players">Just here to play? Player log in here.</a></p>
     </div>
   </section>
 
@@ -213,6 +247,46 @@
     </div>
   </section>
 
+  <!-- LEAGUE -->
+  <section id="view-league" class="view" hidden>
+    <div class="view-inner">
+      <div class="view-head reveal">
+        <p class="eyebrow" data-i18n="league_eyebrow">Groups &amp; fixtures</p>
+        <h1 class="display" data-i18n="league_title">League</h1>
+      </div>
+      <div class="sport-tabs reveal" id="league-tabs"></div>
+
+      <div class="panel reveal">
+        <h2 data-i18n="league_participation_title">Play in the league</h2>
+        <p class="panel-sub" id="league-participation-status"></p>
+        <button type="button" class="btn btn-primary btn-small" id="btn-league-participation" disabled></button>
+      </div>
+
+      <div id="league-no-season" class="panel reveal" hidden>
+        <p class="empty" data-i18n="league_no_season">No league season is running for this sport right now.</p>
+      </div>
+
+      <div id="league-content" hidden>
+        <div class="panel reveal">
+          <h2 id="league-group-name">&nbsp;</h2>
+          <p class="panel-sub" data-i18n="league_standings_sub">Sorted by league rating.</p>
+          <div class="ladder-list league-standings" id="league-standings-list"></div>
+        </div>
+
+        <div class="panel reveal">
+          <h2 data-i18n="league_fixtures_title">Your fixtures</h2>
+          <p class="panel-sub" id="league-fixtures-format"></p>
+          <div class="card-list" id="league-fixtures-list"></div>
+        </div>
+
+        <div class="panel reveal">
+          <h2 data-i18n="league_other_groups_title">Other groups</h2>
+          <div class="card-list" id="league-other-groups-list"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- HISTORY -->
   <section id="view-history" class="view" hidden>
     <div class="view-inner">
@@ -237,6 +311,55 @@
         <h2 data-i18n="settings_sports_title">Sports offered</h2>
         <p class="panel-sub" data-i18n="settings_sports_sub">Players can only log matches, join the ladder, or look for a game in sports you enable here.</p>
         <div id="settings-sports-list" class="card-list"></div>
+      </div>
+
+      <div class="panel reveal">
+        <h2 data-i18n="settings_features_title">Systems</h2>
+        <p class="panel-sub" data-i18n="settings_features_sub">Turn off any of these to hide them from players entirely. Logging and confirming matches always works.</p>
+        <div id="settings-features-list" class="card-list"></div>
+      </div>
+
+      <div id="settings-league-panels" hidden>
+      <div class="panel reveal">
+        <h2 data-i18n="settings_scheduling_title">Court scheduling</h2>
+        <p class="panel-sub" data-i18n="settings_scheduling_sub">Used to lay out league fixtures across courts and opening hours.</p>
+        <form id="form-scheduling" class="auth-form">
+          <div id="scheduling-court-counts" class="card-list"></div>
+          <label><span data-i18n="label_open_time">Opens</span>
+            <input type="time" name="open_time" required />
+          </label>
+          <label><span data-i18n="label_close_time">Closes</span>
+            <input type="time" name="close_time" required />
+          </label>
+          <label><span data-i18n="label_slot_minutes">Slot length (minutes)</span>
+            <input type="number" name="slot_minutes" min="5" step="5" required />
+          </label>
+          <p class="form-error" id="scheduling-error"></p>
+          <button type="submit" class="btn btn-primary btn-small" data-i18n="btn_save_scheduling">Save</button>
+        </form>
+      </div>
+
+      <div class="panel reveal">
+        <h2 data-i18n="settings_league_title">Start a league season</h2>
+        <p class="panel-sub" data-i18n="settings_league_sub">Groups players signed up for this sport by rating (max 8 per group) and schedules an all-play-all fixture list.</p>
+        <form id="form-league-season" class="auth-form">
+          <label><span data-i18n="label_sport">Sport</span></label>
+          <div class="segmented sport-picker" id="league-season-sport-picker"></div>
+          <label><span data-i18n="label_season_ends">Season ends</span>
+            <input type="date" name="ends_at" required />
+          </label>
+          <label><span data-i18n="label_format_sets">Format (best of)</span>
+            <select name="format_sets">
+              <option value="3">3</option>
+              <option value="5" selected>5</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-preview-season" data-i18n="btn_preview_season">Preview</button>
+          <div id="league-season-preview" class="form-hint" hidden></div>
+          <p class="form-error" id="league-season-error"></p>
+          <button type="submit" class="btn btn-primary btn-small" id="btn-start-season" disabled data-i18n="btn_start_season">Start season</button>
+        </form>
+      </div>
       </div>
     </div>
   </section>
@@ -274,6 +397,18 @@
   <div class="modal connection-modal" role="dialog" aria-modal="true">
     <button class="modal-close" id="connection-modal-close" aria-label="Close" data-i18n="modal_close">Close</button>
     <div class="connection-modal-body" id="connection-modal-body"></div>
+  </div>
+</div>
+
+<!-- RESCHEDULE MODAL -->
+<div class="modal-backdrop" id="reschedule-modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <button class="modal-close" id="reschedule-modal-close" aria-label="Close" data-i18n="modal_close">Close</button>
+    <h2 data-i18n="reschedule_modal_title">Propose a new time</h2>
+    <p class="form-hint" data-i18n="reschedule_modal_hint">Pick up to 3 times. Your opponent accepts one or declines them all.</p>
+    <div id="reschedule-slot-list" class="card-list reschedule-slot-list"></div>
+    <p class="form-error" id="reschedule-error"></p>
+    <button type="button" class="btn btn-primary" id="btn-submit-reschedule" data-i18n="btn_propose_times">Propose times</button>
   </div>
 </div>
 
