@@ -1,16 +1,37 @@
 """
-Rally — backend for a single-venue racket-sports ladder (squash, badminton, table tennis).
+Rally — backend for a racket-sports club league (squash, badminton, table tennis).
 
-Match state machine:
+A league is a series of rounds. Players sign up for each round separately; when signup
+closes the app pairs the signed-up players according to the round's format, which the club
+admin picks when opening the round:
 
-    POST /matches
+    draw      every player gets one opponent of similar rating (Swiss-style)
+    groups    players are split into groups by rating and play everyone in their group
+    knockout  a seeded bracket played in stages; winners advance, the last one left wins
+
+Either way the result is a set of pairings. The two players of a pairing arrange the match
+themselves and report the result before the play deadline.
+
+Round state machine (advanced lazily on read and by the background sweep):
+
+    POST /league/rounds (admin)
          |
          v
-      pending ----confirm (opponent)----> confirmed -------\
-         |                                                   > Elo applied
-         |----dispute (opponent)----> voided (no rating change)
-         |
-         |----24h elapse, no response----> auto_confirmed --/
+      signup ----signup deadline / admin "draw now"----> playing ----play deadline----> finished
+
+Pairing state machine (one drawn pair of players inside a round):
+
+      open ----POST /matches----> reported ----confirm / 24h auto-confirm----> played (Elo applied)
+        ^                            |
+        \---------dispute-----------/          (match voided, no rating change)
+
+The club's admin can take any result back (POST /matches/{id}/void): the rating change is
+undone and the pairing is `open` again.
+
+A pairing still `open` when its round is `finished` simply went unplayed: no rating change.
+A knockout round additionally steps through stages while `playing` (see advance_knockout): a
+pairing left `open` when its stage ends went unplayed and both players are out; a player
+without an opponent gets a `bye` pairing and advances.
 
 Run:
     pip install -r requirements.txt
@@ -23,29 +44,27 @@ import hmac
 import json
 import math
 import os
+import random
 import re
 import secrets
+import smtplib
 import sqlite3
+import ssl
+import threading
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from datetime import time as dtime
+from email.message import EmailMessage
+from itertools import combinations
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, EmailStr, Field
 
 DB_PATH = os.environ.get("RALLY_DB_PATH", os.path.join(os.path.dirname(__file__), "rally.db"))
 
 SPORTS = ("squash", "badminton", "table_tennis")
 SportLiteral = Literal["squash", "badminton", "table_tennis"]
-
-# Optional venue-level systems, each independently toggleable by the venue admin,
-# on by default. Match logging/confirm/dispute itself is core and never gated.
-FEATURES = ("ladder", "matchmaking", "league")
-FeatureLiteral = Literal["ladder", "matchmaking", "league"]
-DEFAULT_ENABLED_FEATURES = list(FEATURES)
 
 DEFAULT_RATING = 1500.0
 
@@ -60,20 +79,37 @@ POINT_SHARE_WEIGHT = 0.5
 SESSION_TTL_DAYS = 30
 CONFIRM_WINDOW_HOURS = 24
 SWEEP_INTERVAL_SECONDS = int(os.environ.get("RALLY_SWEEP_INTERVAL_SECONDS", "60"))
-AVAILABILITY_WINDOW_HOURS = 24
+
+# Deployment settings, all optional.
+# "closed" stops strangers from registering new clubs once yours exists.
+VENUE_SIGNUP_OPEN = os.environ.get("RALLY_VENUE_SIGNUP", "open") != "closed"
+# Where the frontend lives, e.g. https://liga.example.cz; goes into the e-mails as a link.
+PUBLIC_URL = os.environ.get("RALLY_PUBLIC_URL", "").rstrip("/")
+# Outgoing mail, one of two ways: Resend's HTTPS API (RALLY_RESEND_API_KEY; hosts such as
+# Railway block SMTP ports on their cheaper plans) or any SMTP server with STARTTLS.
+RESEND_API_KEY = os.environ.get("RALLY_RESEND_API_KEY")
+SMTP_HOST = os.environ.get("RALLY_SMTP_HOST")
+SMTP_PORT = int(os.environ.get("RALLY_SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("RALLY_SMTP_USER")
+SMTP_PASSWORD = os.environ.get("RALLY_SMTP_PASSWORD")
+MAIL_FROM = os.environ.get("RALLY_MAIL_FROM", SMTP_USER or "")
+# Mail is on only when it can be sent and a link in it would work. While it is off, nothing
+# is sent, new accounts need no e-mail confirmation and "forgot password" is not offered.
+MAIL_ON = bool((RESEND_API_KEY or SMTP_HOST) and MAIL_FROM and PUBLIC_URL)
+VERIFY_LINK_HOURS = 48
+RESET_LINK_MINUTES = 60
+
+# Logging in to one e-mail is refused after this many wrong passwords within the window.
+LOGIN_MAX_FAILURES = 8
+LOGIN_WINDOW_MINUTES = 15
 
 PBKDF2_ITERATIONS = 300_000
 
-# League seasons: fixed 3-set forfeit scoreline per sport, at that sport's normal
-# game target (badminton games go to 21, squash/table tennis to 11).
-SPORT_TARGET_POINTS = {"squash": 11, "badminton": 21, "table_tennis": 11}
-# Rating scope -> backing table. Looked up (never string-interpolated) so a caller
-# can't smuggle an arbitrary table name into SQL.
-RATING_TABLE_BY_SCOPE = {"ladder": "ratings", "league": "league_ratings"}
-MAX_GROUP_SIZE = 8
-# How long after a fixture's scheduled time it stays open before it can be forfeited,
-# so players have a chance to log the result they just played.
-FIXTURE_GRACE_HOURS = 24
+# The draw avoids pairing two players who already met in this many previous rounds.
+REMATCH_AVOID_ROUNDS = 3
+# How a round turns its signups into pairings once signup closes (see draw_round).
+RoundFormat = Literal["draw", "groups", "knockout"]
+DEFAULT_GROUP_SIZE = 4
 DEFAULT_LEAGUE_FORMAT_SETS = 5
 
 
@@ -133,7 +169,8 @@ CREATE TABLE IF NOT EXISTS venues (
     address TEXT,
     latitude REAL,
     longitude REAL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    invite_code TEXT                  -- players can only join the club with this (see register)
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -147,6 +184,9 @@ CREATE TABLE IF NOT EXISTS users (
     phone TEXT,
     venue_id INTEGER REFERENCES venues(id),
     role TEXT NOT NULL DEFAULT 'player',
+    removed_at TEXT,                  -- set when the admin removes the player; the row stays for history
+    lang TEXT NOT NULL DEFAULT 'cs',  -- language of the e-mails sent to this user: 'cs' | 'en'
+    email_verified_at TEXT,           -- NULL until the link in the confirmation e-mail is opened
     UNIQUE(email, venue_id)           -- same email may register at different venues
 );
 
@@ -155,6 +195,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id),
     token TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+-- One-time links sent by e-mail. Only a hash of the token is stored, so a copy of the
+-- database is not a pile of working links.
+CREATE TABLE IF NOT EXISTS email_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL,               -- verify | reset
     expires_at TEXT NOT NULL
 );
 
@@ -175,7 +224,7 @@ CREATE TABLE IF NOT EXISTS matches (
     opponent_id INTEGER NOT NULL REFERENCES users(id),
     winner_id INTEGER NOT NULL REFERENCES users(id),
     status TEXT NOT NULL DEFAULT 'pending',   -- pending | confirmed | auto_confirmed | voided
-    void_reason TEXT,                          -- 'disputed' (only reason today)
+    void_reason TEXT,                          -- 'disputed' (by the opponent) | 'admin'
     created_at TEXT NOT NULL,
     confirm_deadline TEXT NOT NULL,
     resolved_at TEXT,
@@ -194,98 +243,40 @@ CREATE TABLE IF NOT EXISTS confirmations (
     responded_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS availability (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    sport TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    UNIQUE(user_id, sport)
-);
-
-CREATE TABLE IF NOT EXISTS swipes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    swiper_id INTEGER NOT NULL REFERENCES users(id),
-    swipee_id INTEGER NOT NULL REFERENCES users(id),
-    sport TEXT NOT NULL,
-    direction TEXT NOT NULL,   -- 'like' | 'pass'
-    created_at TEXT NOT NULL,
-    UNIQUE(swiper_id, swipee_id, sport)
-);
-
-CREATE TABLE IF NOT EXISTS league_ratings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    sport TEXT NOT NULL,
-    rating REAL NOT NULL DEFAULT 1500,
-    matches_played INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL,
-    UNIQUE(user_id, sport)
-);
-
-CREATE TABLE IF NOT EXISTS league_participation (
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    sport TEXT NOT NULL,
-    PRIMARY KEY (user_id, sport)
-);
-
-CREATE TABLE IF NOT EXISTS venue_sport_courts (
+CREATE TABLE IF NOT EXISTS rounds (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     venue_id INTEGER NOT NULL REFERENCES venues(id),
     sport TEXT NOT NULL,
-    court_count INTEGER NOT NULL DEFAULT 1,
-    UNIQUE(venue_id, sport)
-);
-
-CREATE TABLE IF NOT EXISTS league_seasons (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    venue_id INTEGER NOT NULL REFERENCES venues(id),
-    sport TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active',   -- active | finished
-    format_sets INTEGER NOT NULL,
-    starts_at TEXT NOT NULL,
-    ends_at TEXT NOT NULL,
+    number INTEGER NOT NULL,                  -- 1, 2, 3... per venue + sport
+    status TEXT NOT NULL DEFAULT 'signup',    -- signup | playing | finished
+    signup_deadline TEXT NOT NULL,            -- the draw happens once this passes
+    play_deadline TEXT NOT NULL,              -- results must be reported by then
+    format_sets INTEGER NOT NULL,             -- best of N
+    format TEXT NOT NULL DEFAULT 'draw',      -- draw | groups | knockout (see RoundFormat)
+    group_size INTEGER,                       -- groups format only: max players per group
+    stage INTEGER,                            -- knockout only: the bracket stage being played (1 = first)
+    stage_deadline TEXT,                      -- knockout only: when that stage ends
     created_at TEXT NOT NULL,
-    created_by INTEGER NOT NULL REFERENCES users(id)
+    UNIQUE(venue_id, sport, number)
 );
 
-CREATE TABLE IF NOT EXISTS league_groups (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    season_id INTEGER NOT NULL REFERENCES league_seasons(id),
-    rank_order INTEGER NOT NULL,   -- 0 = strongest group
-    name TEXT NOT NULL             -- 'A', 'B', ...
-);
-
-CREATE TABLE IF NOT EXISTS league_group_members (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_id INTEGER NOT NULL REFERENCES league_groups(id),
+CREATE TABLE IF NOT EXISTS round_signups (
+    round_id INTEGER NOT NULL REFERENCES rounds(id),
     user_id INTEGER NOT NULL REFERENCES users(id),
-    seed_rating REAL NOT NULL,
-    UNIQUE(group_id, user_id)
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (round_id, user_id)
 );
 
-CREATE TABLE IF NOT EXISTS league_fixtures (
+CREATE TABLE IF NOT EXISTS pairings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_id INTEGER NOT NULL REFERENCES league_groups(id),
+    round_id INTEGER NOT NULL REFERENCES rounds(id),
     player_a_id INTEGER NOT NULL REFERENCES users(id),
-    player_b_id INTEGER NOT NULL REFERENCES users(id),
-    scheduled_at TEXT NOT NULL,
-    court INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'scheduled',  -- scheduled | played | walkover_a | walkover_b | walkover_both
-    match_id INTEGER REFERENCES matches(id),
-    resolved_at TEXT,
-    UNIQUE(group_id, player_a_id, player_b_id)
-);
-
-CREATE TABLE IF NOT EXISTS league_reschedules (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fixture_id INTEGER NOT NULL REFERENCES league_fixtures(id),
-    requester_id INTEGER NOT NULL REFERENCES users(id),
-    proposed_slots_json TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',    -- pending | accepted | declined
-    accepted_slot TEXT,
-    created_at TEXT NOT NULL,
-    responded_at TEXT
+    player_b_id INTEGER REFERENCES users(id), -- NULL only for a knockout bye
+    group_no INTEGER,                         -- groups format only: 0 = strongest group
+    stage INTEGER,                            -- knockout only: bracket stage of this pairing
+    slot INTEGER,                             -- knockout only: position within the stage, top to bottom
+    status TEXT NOT NULL DEFAULT 'open',      -- open | reported | played | bye
+    match_id INTEGER REFERENCES matches(id)   -- the reported/played match, if any
 );
 """
 
@@ -297,10 +288,12 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl_type_and_default: str) -> None:
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl_type_and_default: str) -> bool:
+    """Adds the column if the table doesn't have it yet; True if it was added just now."""
     existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in existing:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type_and_default}")
+    return column not in existing
 
 
 def _migrate_to_multi_venue(conn: sqlite3.Connection) -> None:
@@ -391,15 +384,18 @@ def init_db() -> None:
         _ensure_column(conn, "venues", "address", "TEXT")
         _ensure_column(conn, "venues", "latitude", "REAL")
         _ensure_column(conn, "venues", "longitude", "REAL")
-        _ensure_column(conn, "venues", "court_count", "INTEGER NOT NULL DEFAULT 1")
-        _ensure_column(conn, "venues", "open_time", "TEXT NOT NULL DEFAULT '08:00'")
-        _ensure_column(conn, "venues", "close_time", "TEXT NOT NULL DEFAULT '22:00'")
-        _ensure_column(conn, "venues", "slot_minutes", "INTEGER NOT NULL DEFAULT 45")
-        _ensure_column(conn, "venues", "enabled_features", "TEXT NOT NULL DEFAULT '[\"ladder\",\"matchmaking\",\"league\"]'")
-        _ensure_column(conn, "matches", "league_fixture_id", "INTEGER")
-        _ensure_column(conn, "matches", "is_walkover", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "matches", "pairing_id", "INTEGER")
         _migrate_to_multi_venue(conn)
         _migrate_email_uniqueness(conn)
+        # After the rebuild above, which only copies the columns it knows.
+        _ensure_column(conn, "users", "removed_at", "TEXT")
+        _ensure_column(conn, "users", "lang", "TEXT NOT NULL DEFAULT 'cs'")
+        if _ensure_column(conn, "users", "email_verified_at", "TEXT"):
+            # Accounts from before confirmation existed are not asked to confirm.
+            conn.execute("UPDATE users SET email_verified_at = created_at")
+        _ensure_column(conn, "venues", "invite_code", "TEXT")
+        for row in conn.execute("SELECT id FROM venues WHERE invite_code IS NULL").fetchall():
+            conn.execute("UPDATE venues SET invite_code = ? WHERE id = ?", (new_invite_code(conn), row["id"]))
         conn.commit()
     finally:
         conn.close()
@@ -424,6 +420,163 @@ def db_dep():
 
 
 # --------------------------------------------------------------------------
+# e-mail (stdlib only; does nothing unless MAIL_ON)
+# --------------------------------------------------------------------------
+
+SPORT_NAMES = {
+    "cs": {"squash": "squash", "badminton": "badminton", "table_tennis": "stolní tenis"},
+    "en": {"squash": "squash", "badminton": "badminton", "table_tennis": "table tennis"},
+}
+
+# key -> language -> (subject, body). Each user gets their own language (users.lang, which
+# follows the language they use the app in). A Czech date already ends with a full stop.
+MAILS = {
+    "round_open": {
+        "cs": ("Rally: kolo {n} nabírá hráče",
+               "Kolo {n} ({sport}) nabírá hráče. Přihlas se do {signup_day}, hraje se do {play_day}\n\n{url}"),
+        "en": ("Rally: round {n} is open",
+               "Round {n} ({sport}) is open for signups. Sign up by {signup_day}; matches are played until {play_day}.\n\n{url}"),
+    },
+    "round_drawn": {
+        "cs": ("Rally: kolo {n} je nalosované",
+               "Kolo {n} ({sport}) je nalosované. Soupeře a kontakt na něj najdeš v aplikaci. Hraje se do {play_day}\n\n{url}"),
+        "en": ("Rally: round {n} has been drawn",
+               "Round {n} ({sport}) has been drawn. Your opponent and how to reach them are in the app. "
+               "Matches are played until {play_day}.\n\n{url}"),
+    },
+    "bracket_next": {
+        "cs": ("Rally: pavouk kola {n} pokračuje",
+               "Postupuješ do další fáze pavouka. Nového soupeře a kontakt na něj najdeš v aplikaci.\n\n{url}"),
+        "en": ("Rally: the round {n} bracket moves on",
+               "You are through to the next stage of the bracket. Your new opponent and how to reach them are in the app.\n\n{url}"),
+    },
+    "result_reported": {
+        "cs": ("Rally: {name} zapsal(a) výsledek",
+               "{name} zapsal(a) výsledek vašeho zápasu:\n{name} {score} {opponent}\n\n"
+               "Do {hours} hodin ho v aplikaci potvrď nebo rozporuj, jinak se potvrdí sám.\n\n{url}"),
+        "en": ("Rally: {name} entered a result",
+               "{name} entered the result of your match:\n{name} {score} {opponent}\n\n"
+               "Confirm or dispute it in the app within {hours} hours, otherwise it confirms itself.\n\n{url}"),
+    },
+    "verify": {
+        "cs": ("Rally: potvrď svůj e-mail",
+               "Ahoj {name},\npotvrď prosím svůj e-mail pro ligu klubu {club}. Odkaz platí {hours} hodin:\n\n{link}\n\n"
+               "Pokud ses do Rally neregistroval(a), tuhle zprávu ignoruj."),
+        "en": ("Rally: confirm your e-mail",
+               "Hi {name},\nplease confirm your e-mail for the {club} league. The link works for {hours} hours:\n\n{link}\n\n"
+               "If you didn't sign up for Rally, ignore this message."),
+    },
+    "reset": {
+        "cs": ("Rally: nové heslo",
+               "Ahoj {name},\ntímhle odkazem si nastavíš nové heslo do ligy klubu {club}. Platí {minutes} minut:\n\n{link}\n\n"
+               "Pokud jsi o nové heslo nežádal(a), tuhle zprávu ignoruj. Heslo zůstává stejné."),
+        "en": ("Rally: new password",
+               "Hi {name},\nuse this link to set a new password for the {club} league. It works for {minutes} minutes:\n\n{link}\n\n"
+               "If you didn't ask for a new password, ignore this message. Your password stays the same."),
+    },
+}
+
+
+def _deliver(messages: list) -> None:
+    try:
+        if RESEND_API_KEY:
+            for recipient, subject, body in messages:
+                request = urllib.request.Request(
+                    "https://api.resend.com/emails",
+                    data=json.dumps({"from": MAIL_FROM, "to": [recipient], "subject": subject, "text": body}).encode(),
+                    # Resend turns away requests without a User-Agent of their own.
+                    headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json",
+                             "User-Agent": "rally-league/1.0"},
+                )
+                urllib.request.urlopen(request, timeout=20).close()
+            return
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as smtp:
+            smtp.starttls(context=ssl.create_default_context())
+            if SMTP_USER:
+                smtp.login(SMTP_USER, SMTP_PASSWORD or "")
+            for recipient, subject, body in messages:
+                message = EmailMessage()
+                message["From"], message["To"], message["Subject"] = MAIL_FROM, recipient, subject
+                message.set_content(body)
+                smtp.send_message(message)
+    except Exception as exc:  # a mail service being down must never break the league
+        print(f"[mail] sending {len(messages)} message(s) failed: {exc}")
+
+
+def send_mail(messages: list) -> None:
+    """Sends (recipient, subject, body) plain-text messages on a thread, so the request that
+    caused them doesn't wait for the mail service."""
+    # ponytail: the thread starts before the request's transaction commits, so a request that
+    # then fails has still sent its mail. Queue in a table and send from the sweep if that bites.
+    if MAIL_ON and messages:
+        threading.Thread(target=_deliver, args=(messages,), daemon=True).start()
+
+
+def day_in(lang: str, iso_string: str) -> str:
+    """'9. 12.' / '9 Dec'. Deadlines are stored as the end of a day, so the UTC date is the
+    day meant."""
+    day = parse_iso(iso_string)
+    return f"{day.day}. {day.month}." if lang == "cs" else f"{day.day} {day.strftime('%b')}"
+
+
+def mail_users(conn: sqlite3.Connection, user_ids, key: str, **values) -> None:
+    """Sends the MAILS[key] message to each of the users in their own language. A value named
+    *_day is a stored deadline and `sport` a sport's key; both are put into that language."""
+    ids = [user_id for user_id in user_ids if user_id]
+    if not ids:
+        return
+    rows = conn.execute(
+        f"SELECT email, lang FROM users WHERE removed_at IS NULL AND id IN ({','.join('?' * len(ids))})", ids
+    ).fetchall()
+    messages = []
+    for row in rows:
+        lang = row["lang"] if row["lang"] in SPORT_NAMES else "cs"
+        shown = {
+            name: day_in(lang, value) if name.endswith("_day") else SPORT_NAMES[lang][value] if name == "sport" else value
+            for name, value in values.items()
+        }
+        subject, body = MAILS[key][lang]
+        messages.append((row["email"], subject.format(**shown), body.format(url=PUBLIC_URL, **shown)))
+    send_mail(messages)
+
+
+def new_email_token(conn: sqlite3.Connection, user_id: int, kind: str, lifetime: timedelta) -> str:
+    token = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO email_tokens (token_hash, user_id, kind, expires_at) VALUES (?, ?, ?, ?)",
+        (hashlib.sha256(token.encode()).hexdigest(), user_id, kind, iso(now_utc() + lifetime)),
+    )
+    return token
+
+
+def use_email_token(conn: sqlite3.Connection, token: str, kind: str) -> sqlite3.Row:
+    """The user a link from an e-mail belongs to. A link works once: using it also throws
+    away the user's other links of that kind."""
+    row = conn.execute(
+        "SELECT users.*, email_tokens.expires_at AS link_expires_at FROM email_tokens "
+        "JOIN users ON users.id = email_tokens.user_id "
+        "WHERE token_hash = ? AND kind = ? AND users.removed_at IS NULL",
+        (hashlib.sha256(token.encode()).hexdigest(), kind),
+    ).fetchone()
+    if row is None or parse_iso(row["link_expires_at"]) <= now_utc():
+        raise HTTPException(400, "This link is no longer valid")
+    conn.execute("DELETE FROM email_tokens WHERE user_id = ? AND kind = ?", (row["id"], kind))
+    return row
+
+
+def send_link(conn: sqlite3.Connection, user: sqlite3.Row, kind: str) -> None:
+    """Mails the user a one-time link: 'verify' confirms their address, 'reset' lets them set
+    a new password. Both open a page of the frontend (/auth/verify, /auth/reset)."""
+    lifetime = timedelta(hours=VERIFY_LINK_HOURS) if kind == "verify" else timedelta(minutes=RESET_LINK_MINUTES)
+    token = new_email_token(conn, user["id"], kind, lifetime)
+    club = conn.execute("SELECT name FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()["name"]
+    mail_users(
+        conn, [user["id"]], kind, name=user["name"].split()[0], club=club, link=f"{PUBLIC_URL}/auth/{kind}?token={token}",
+        hours=VERIFY_LINK_HOURS, minutes=RESET_LINK_MINUTES,
+    )
+
+
+# --------------------------------------------------------------------------
 # rating helpers
 # --------------------------------------------------------------------------
 
@@ -437,40 +590,11 @@ def ensure_ratings_rows(conn: sqlite3.Connection, user_id: int) -> None:
         )
 
 
-def get_rating(conn: sqlite3.Connection, user_id: int, sport: str, scope: str = "ladder") -> float:
-    table = RATING_TABLE_BY_SCOPE[scope]
+def get_rating(conn: sqlite3.Connection, user_id: int, sport: str) -> float:
     row = conn.execute(
-        f"SELECT rating FROM {table} WHERE user_id = ? AND sport = ?", (user_id, sport)
+        "SELECT rating FROM ratings WHERE user_id = ? AND sport = ?", (user_id, sport)
     ).fetchone()
     return row["rating"] if row else DEFAULT_RATING
-
-
-def ensure_league_rating_row(conn: sqlite3.Connection, user_id: int, sport: str) -> float:
-    """Creates a player's league rating row the first time they enter a season for this
-    sport, seeded from their current ladder rating. Returns the resulting league rating."""
-    existing = conn.execute(
-        "SELECT rating FROM league_ratings WHERE user_id = ? AND sport = ?", (user_id, sport)
-    ).fetchone()
-    if existing:
-        return existing["rating"]
-    seed = get_rating(conn, user_id, sport, scope="ladder")
-    conn.execute(
-        "INSERT INTO league_ratings (user_id, sport, rating, matches_played, updated_at) "
-        "VALUES (?, ?, ?, 0, ?)",
-        (user_id, sport, seed, iso(now_utc())),
-    )
-    return seed
-
-
-def get_active_availability(conn: sqlite3.Connection, user_id: int, sport: str) -> Optional[sqlite3.Row]:
-    return conn.execute(
-        "SELECT * FROM availability WHERE user_id = ? AND sport = ? AND expires_at > ?",
-        (user_id, sport, iso(now_utc())),
-    ).fetchone()
-
-
-def clear_availability(conn: sqlite3.Connection, user_id: int, sport: str) -> None:
-    conn.execute("DELETE FROM availability WHERE user_id = ? AND sport = ?", (user_id, sport))
 
 
 def slugify(name: str) -> str:
@@ -488,16 +612,19 @@ def unique_venue_slug(conn: sqlite3.Connection, name: str) -> str:
     return slug
 
 
+def new_invite_code(conn: sqlite3.Connection) -> str:
+    """Eight characters a player types (or gets in a link) to join a club. No 0/O or 1/I, so
+    it survives being read out loud."""
+    while True:
+        code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
+        if not conn.execute("SELECT 1 FROM venues WHERE invite_code = ?", (code,)).fetchone():
+            return code
+
+
 def require_sport_enabled(conn: sqlite3.Connection, venue_id: int, sport: str) -> None:
     venue = conn.execute("SELECT enabled_sports FROM venues WHERE id = ?", (venue_id,)).fetchone()
     if not venue or sport not in json.loads(venue["enabled_sports"]):
         raise HTTPException(404, "Sport not offered at this venue")
-
-
-def require_feature_enabled(conn: sqlite3.Connection, venue_id: int, feature: str) -> None:
-    venue = conn.execute("SELECT enabled_features FROM venues WHERE id = ?", (venue_id,)).fetchone()
-    if not venue or feature not in json.loads(venue["enabled_features"]):
-        raise HTTPException(404, "This feature isn't enabled at this venue")
 
 
 def required_set_wins(format_sets: int) -> int:
@@ -545,13 +672,10 @@ def apply_elo(
     sets_won_loser: int,
     points_won_winner: int,
     points_won_loser: int,
-    scope: str = "ladder",
 ) -> tuple[float, float, float, float]:
-    """Updates the ratings table for the given scope (ladder or league), returns
-    (winner_before, winner_after, loser_before, loser_after)."""
-    table = RATING_TABLE_BY_SCOPE[scope]
-    winner_before = get_rating(conn, winner_id, sport, scope=scope)
-    loser_before = get_rating(conn, loser_id, sport, scope=scope)
+    """Updates both players' ratings, returns (winner_before, winner_after, loser_before, loser_after)."""
+    winner_before = get_rating(conn, winner_id, sport)
+    loser_before = get_rating(conn, loser_id, sport)
     delta = match_rating_delta(
         winner_before, loser_before, sets_won_winner, sets_won_loser, points_won_winner, points_won_loser
     )
@@ -559,12 +683,12 @@ def apply_elo(
     loser_after = loser_before - delta
     ts = iso(now_utc())
     conn.execute(
-        f"UPDATE {table} SET rating = ?, matches_played = matches_played + 1, updated_at = ? "
+        "UPDATE ratings SET rating = ?, matches_played = matches_played + 1, updated_at = ? "
         "WHERE user_id = ? AND sport = ?",
         (winner_after, ts, winner_id, sport),
     )
     conn.execute(
-        f"UPDATE {table} SET rating = ?, matches_played = matches_played + 1, updated_at = ? "
+        "UPDATE ratings SET rating = ?, matches_played = matches_played + 1, updated_at = ? "
         "WHERE user_id = ? AND sport = ?",
         (loser_after, ts, loser_id, sport),
     )
@@ -588,24 +712,19 @@ def resolve_match(conn: sqlite3.Connection, match: sqlite3.Row, outcome: Literal
             "UPDATE confirmations SET action = 'disputed', responded_at = ? WHERE match_id = ?",
             (now, match["id"]),
         )
-        if match["league_fixture_id"]:
-            # A disputed league match still needs to be played, so hand the fixture back.
-            conn.execute(
-                "UPDATE league_fixtures SET status = 'scheduled', match_id = NULL, resolved_at = NULL "
-                "WHERE id = ?",
-                (match["league_fixture_id"],),
-            )
+        # A disputed match still needs to be played (or re-reported), so reopen the pairing.
+        conn.execute(
+            "UPDATE pairings SET status = 'open', match_id = NULL WHERE id = ?", (match["pairing_id"],)
+        )
         return
 
     reporter_is_winner = match["winner_id"] == match["reporter_id"]
     loser_id = match["opponent_id"] if reporter_is_winner else match["reporter_id"]
     sets = json.loads(match["sets_json"])
     sets_won_winner, sets_won_loser, points_won_winner, points_won_loser = analyze_sets(sets, reporter_is_winner)
-    scope = "league" if match["league_fixture_id"] else "ladder"
     winner_before, winner_after, loser_before, loser_after = apply_elo(
         conn, match["winner_id"], loser_id, match["sport"],
         sets_won_winner, sets_won_loser, points_won_winner, points_won_loser,
-        scope=scope,
     )
     conn.execute(
         "UPDATE matches SET status = ?, resolved_at = ?, "
@@ -617,11 +736,7 @@ def resolve_match(conn: sqlite3.Connection, match: sqlite3.Row, outcome: Literal
         "UPDATE confirmations SET action = ?, responded_at = ? WHERE match_id = ?",
         (outcome, now, match["id"]),
     )
-    if match["league_fixture_id"]:
-        conn.execute(
-            "UPDATE league_fixtures SET status = 'played', match_id = ?, resolved_at = ? WHERE id = ?",
-            (match["id"], now, match["league_fixture_id"]),
-        )
+    conn.execute("UPDATE pairings SET status = 'played' WHERE id = ?", (match["pairing_id"],))
 
 
 def resolve_if_expired(conn: sqlite3.Connection, match: sqlite3.Row) -> sqlite3.Row:
@@ -639,7 +754,9 @@ def sweep_expired(conn: sqlite3.Connection) -> int:
     ).fetchall()
     for row in rows:
         resolve_match(conn, row, "auto_confirmed")
-    sweep_overdue_fixtures(conn)
+    advance_rounds(conn)
+    conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (iso(now_utc()),))
+    conn.execute("DELETE FROM email_tokens WHERE expires_at <= ?", (iso(now_utc()),))
     return len(rows)
 
 
@@ -647,27 +764,37 @@ def sweep_expired(conn: sqlite3.Connection) -> int:
 # league
 # --------------------------------------------------------------------------
 
-def eligible_league_players(conn: sqlite3.Connection, venue_id: int, sport: str) -> list:
-    """Players who opted into this sport's next league season at this venue."""
-    return conn.execute(
-        "SELECT users.id AS user_id, users.name FROM league_participation "
-        "JOIN users ON users.id = league_participation.user_id "
-        "LEFT JOIN ratings ON ratings.user_id = users.id AND ratings.sport = league_participation.sport "
-        "WHERE league_participation.sport = ? AND users.venue_id = ? "
-        "ORDER BY COALESCE(ratings.rating, ?) DESC, users.id",
-        (sport, venue_id, DEFAULT_RATING),
-    ).fetchall()
+def create_round(
+    conn: sqlite3.Connection,
+    venue_id: int,
+    sport: str,
+    signup_deadline: datetime,
+    play_deadline: datetime,
+    format_sets: int = DEFAULT_LEAGUE_FORMAT_SETS,
+    format: str = "draw",
+    group_size: Optional[int] = None,
+) -> sqlite3.Row:
+    """Opens signup for the next numbered round of a venue's league in one sport."""
+    number = conn.execute(
+        "SELECT COALESCE(MAX(number), 0) + 1 FROM rounds WHERE venue_id = ? AND sport = ?", (venue_id, sport)
+    ).fetchone()[0]
+    cur = conn.execute(
+        "INSERT INTO rounds (venue_id, sport, number, status, signup_deadline, play_deadline, format_sets, "
+        "format, group_size, created_at) VALUES (?, ?, ?, 'signup', ?, ?, ?, ?, ?, ?)",
+        (venue_id, sport, number, iso(signup_deadline), iso(play_deadline), format_sets,
+         format, group_size if format == "groups" else None, iso(now_utc())),
+    )
+    return conn.execute("SELECT * FROM rounds WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
-def split_into_groups(players: list, max_size: int = MAX_GROUP_SIZE) -> list:
-    """Splits a rating-sorted player list into contiguous groups (strongest group
-    first) of at most max_size, with sizes balanced so no group has more than one
-    extra player than another (21 players, max 8 -> 7/7/7, not 8/8/5)."""
-    n = len(players)
-    if n == 0:
+def split_into_groups(players: list, max_size: int) -> list:
+    """Splits a strongest-first player list into contiguous groups (strongest group first) of
+    at most max_size, with sizes balanced so no group has more than one extra player than
+    another (9 players, max 4 -> 3/3/3, not 4/4/1)."""
+    if not players:
         return []
-    group_count = math.ceil(n / max_size)
-    base, extra = divmod(n, group_count)
+    group_count = math.ceil(len(players) / max_size)
+    base, extra = divmod(len(players), group_count)
     groups = []
     start = 0
     for i in range(group_count):
@@ -677,248 +804,239 @@ def split_into_groups(players: list, max_size: int = MAX_GROUP_SIZE) -> list:
     return groups
 
 
-def round_robin_rounds(player_ids: list) -> list:
-    """Standard circle-method round robin: a list of rounds, each a list of
-    (player_a, player_b) pairs, such that every pair plays exactly once and no player
-    appears twice within the same round (so a round can be scheduled conflict-free).
-    Pads with a None bye if the player count is odd."""
-    ids = list(player_ids)
-    if len(ids) % 2 == 1:
-        ids.append(None)
-    n = len(ids)
-    if n < 2:
-        return []
-    fixed = ids[0]
-    rotating = ids[1:]
-    rounds = []
-    for _ in range(n - 1):
-        ring = [fixed] + rotating
-        pairs = [
-            (ring[i], ring[n - 1 - i])
-            for i in range(n // 2)
-            if ring[i] is not None and ring[n - 1 - i] is not None
-        ]
-        rounds.append(pairs)
-        rotating = rotating[-1:] + rotating[:-1]
-    return rounds
+def pair_players(player_ids: list, recent_opponents: dict) -> list:
+    """Pairs up a strongest-first list of players. Each player in turn gets the closest-ranked
+    remaining player they haven't met recently, or simply the closest-ranked one if they have
+    recently met everybody left. Pure function (no DB), so the draw logic is testable on its own."""
+    # ponytail: greedy, so the last pairs drawn can be rematches a smarter search would avoid.
+    # Upgrade to backtracking / max-weight matching if players complain about repeats.
+    pool = list(player_ids)
+    pairs = []
+    while len(pool) >= 2:
+        player = pool.pop(0)
+        avoid = recent_opponents.get(player, set())
+        index = next((i for i, other in enumerate(pool) if other not in avoid), 0)
+        pairs.append((player, pool.pop(index)))
+    return pairs
 
 
-def get_court_count(conn: sqlite3.Connection, venue_id: int, sport: str) -> int:
-    """Court count is configurable per sport (a venue might have 4 squash courts but
-    only 2 tables), falling back to the venue's default when a sport has no override."""
-    row = conn.execute(
-        "SELECT court_count FROM venue_sport_courts WHERE venue_id = ? AND sport = ?", (venue_id, sport)
-    ).fetchone()
-    if row:
-        return row["court_count"]
-    venue = conn.execute("SELECT court_count FROM venues WHERE id = ?", (venue_id,)).fetchone()
-    return venue["court_count"] if venue else 1
+def bracket_order(size: int) -> list:
+    """Seed numbers in bracket slot order for a power-of-two field, built so the top seeds can
+    only meet late: 8 -> [1, 8, 4, 5, 2, 7, 3, 6] (1 plays 8, 4 plays 5, ...; 1 and 2 are in
+    opposite halves)."""
+    order = [1]
+    while len(order) < size:
+        field = len(order) * 2
+        order = [seed for top in order for seed in (top, field + 1 - top)]
+    return order
 
 
-def get_all_court_counts(conn: sqlite3.Connection, venue_id: int) -> dict:
-    return {sport: get_court_count(conn, venue_id, sport) for sport in SPORTS}
+def stage_deadline(play_deadline: datetime, entrants: int) -> datetime:
+    """When a knockout stage with this many entrants ends: the time left until the round's
+    play deadline is split evenly over the stages still to come (8 entrants -> 3 stages
+    including this one), so the admin only ever sets one date."""
+    # ponytail: a stage that ends late (waiting on a confirmation) eats into the next one's time.
+    # Give stages a minimum length if that turns out to squeeze real matches.
+    now = now_utc()
+    return now + (play_deadline - now) / (entrants.bit_length() - 1)
 
 
-def generate_slots(venue: sqlite3.Row, court_count: int, start: datetime, end: datetime) -> list:
-    """Every (datetime, court) slot the venue can host a fixture in between start and
-    end, derived from its opening hours, slot length, and the given court count."""
-    open_h, open_m = (int(x) for x in venue["open_time"].split(":"))
-    close_h, close_m = (int(x) for x in venue["close_time"].split(":"))
-    slot_minutes = venue["slot_minutes"]
-    slots = []
-    day = start.date()
-    while day <= end.date():
-        day_open = datetime.combine(day, dtime(open_h, open_m), tzinfo=timezone.utc)
-        day_close = datetime.combine(day, dtime(close_h, close_m), tzinfo=timezone.utc)
-        t = max(day_open, start)
-        while t + timedelta(minutes=slot_minutes) <= day_close and t <= end:
-            for court in range(1, court_count + 1):
-                slots.append((t, court))
-            t += timedelta(minutes=slot_minutes)
-        day += timedelta(days=1)
-    return slots
+def create_knockout_stage(conn: sqlite3.Connection, round_row: sqlite3.Row, stage: int, entrants: list) -> None:
+    """Creates one bracket stage from its entrants in slot order (None = nobody arrived in
+    that position). Neighbours play each other; a player whose neighbour is missing gets a bye;
+    an empty pair of positions leaves a hole."""
+    for slot in range(len(entrants) // 2):
+        player_a, player_b = entrants[2 * slot], entrants[2 * slot + 1]
+        if player_a and player_b:
+            conn.execute(
+                "INSERT INTO pairings (round_id, player_a_id, player_b_id, stage, slot) VALUES (?, ?, ?, ?, ?)",
+                (round_row["id"], player_a, player_b, stage, slot),
+            )
+        elif player_a or player_b:
+            conn.execute(
+                "INSERT INTO pairings (round_id, player_a_id, stage, slot, status) VALUES (?, ?, ?, ?, 'bye')",
+                (round_row["id"], player_a or player_b, stage, slot),
+            )
+    deadline = stage_deadline(parse_iso(round_row["play_deadline"]), len(entrants))
+    conn.execute(
+        "UPDATE rounds SET stage = ?, stage_deadline = ? WHERE id = ?", (stage, iso(deadline), round_row["id"])
+    )
 
 
-def schedule_fixtures(conn: sqlite3.Connection, season: sqlite3.Row, venue: sqlite3.Row) -> int:
-    """Builds the round-robin fixture list for every group in a season and assigns each
-    fixture a court and time. Rounds are interleaved across groups and walked in order
-    against the chronological slot list, so play spreads across the whole season window
-    instead of front-loading. Raises 400 if the window/courts can't fit every fixture.
-    Returns the number of fixtures created."""
-    groups = conn.execute(
-        "SELECT * FROM league_groups WHERE season_id = ? ORDER BY rank_order", (season["id"],)
-    ).fetchall()
+def advance_knockout(conn: sqlite3.Connection, round_row: sqlite3.Row) -> None:
+    """Moves a knockout round on to its next stage (or finishes it after the final) once the
+    current stage is settled: every match played, or the stage deadline passed. A result that
+    is reported but not yet confirmed holds the stage open until it resolves (at most
+    CONFIRM_WINDOW_HOURS). Loops because a new stage can consist of byes only."""
+    while round_row["status"] == "playing":
+        stage = round_row["stage"]
+        rows = conn.execute(
+            "SELECT pairings.*, matches.winner_id FROM pairings "
+            "LEFT JOIN matches ON matches.id = pairings.match_id "
+            "WHERE pairings.round_id = ? AND pairings.stage = ? ORDER BY pairings.slot",
+            (round_row["id"], stage),
+        ).fetchall()
+        statuses = {r["status"] for r in rows}
+        if "reported" in statuses:
+            return
+        if "open" in statuses and parse_iso(round_row["stage_deadline"]) > now_utc():
+            return
 
-    rounds_by_group = []
-    for group in groups:
-        member_ids = [
-            r["user_id"]
-            for r in conn.execute(
-                "SELECT user_id FROM league_group_members WHERE group_id = ? ORDER BY seed_rating DESC",
-                (group["id"],),
-            ).fetchall()
-        ]
-        rounds_by_group.append(round_robin_rounds(member_ids))
+        # The first stage always has a row (match or bye) in every slot, so its row count is
+        # the bracket's width; each later stage has half the slots of the one before.
+        first_stage_slots = conn.execute(
+            "SELECT COUNT(*) FROM pairings WHERE round_id = ? AND stage = 1", (round_row["id"],)
+        ).fetchone()[0]
+        slots = first_stage_slots >> (stage - 1)
+        if slots <= 1:
+            conn.execute("UPDATE rounds SET status = 'finished' WHERE id = ?", (round_row["id"],))
+            return
 
-    max_rounds = max((len(r) for r in rounds_by_group), default=0)
-    combined_rounds = []
-    for round_index in range(max_rounds):
-        combined = []
-        for group, group_rounds in zip(groups, rounds_by_group):
-            if round_index < len(group_rounds):
-                for player_a, player_b in group_rounds[round_index]:
-                    combined.append((group["id"], player_a, player_b))
-        combined_rounds.append(combined)
+        # Compare-and-swap on the stage number so a lazy read and the background sweep can't
+        # both build the next stage.
+        claimed = conn.execute(
+            "UPDATE rounds SET stage = ? WHERE id = ? AND stage = ? AND status = 'playing'",
+            (stage + 1, round_row["id"], stage),
+        )
+        if claimed.rowcount == 0:
+            return
+        advancing = {}
+        for r in rows:
+            if r["status"] == "played":
+                advancing[r["slot"]] = r["winner_id"]
+            elif r["status"] == "bye":
+                advancing[r["slot"]] = r["player_a_id"]
+            # else: still open at the deadline = unplayed, and both players are out.
+        create_knockout_stage(conn, round_row, stage + 1, [advancing.get(slot) for slot in range(slots)])
+        mail_users(conn, advancing.values(), "bracket_next", n=round_row["number"])
+        round_row = conn.execute("SELECT * FROM rounds WHERE id = ?", (round_row["id"],)).fetchone()
 
-    total_fixtures = sum(len(r) for r in combined_rounds)
-    court_count = get_court_count(conn, venue["id"], season["sport"])
-    slots = generate_slots(venue, court_count, parse_iso(season["starts_at"]), parse_iso(season["ends_at"]))
-    if len(slots) < total_fixtures:
-        raise HTTPException(
-            400,
-            f"Not enough court time in the season window for {total_fixtures} fixtures "
-            f"({len(slots)} slots available). Widen opening hours, add courts, or extend the end date.",
+
+def draw_round(conn: sqlite3.Connection, round_row: sqlite3.Row) -> None:
+    """Closes signup and creates the round's pairings according to its format: signup ->
+    playing. With fewer than two players there is nothing to play and the round goes straight
+    to finished.
+
+    draw:   one opponent each, via pair_players. With an odd number of signups whoever signed
+            up last sits the round out (a bye).
+    groups: rating-ordered groups via split_into_groups, then every pair within a group
+            (round robin). Nobody sits out; a group may just have an odd number of players.
+    knockout: the first stage of a bracket seeded by rating; the field is padded to a power of
+            two with byes, which bracket_order hands to the top seeds."""
+    # Claim the round first: if a lazy read and the background sweep race to draw the same
+    # round, only one UPDATE matches a row and the other caller backs off.
+    claimed = conn.execute(
+        "UPDATE rounds SET status = 'playing' WHERE id = ? AND status = 'signup'", (round_row["id"],)
+    )
+    if claimed.rowcount == 0:
+        return
+
+    players = [
+        r["user_id"]
+        for r in conn.execute(
+            "SELECT user_id FROM round_signups WHERE round_id = ? ORDER BY created_at, user_id", (round_row["id"],)
+        ).fetchall()
+    ]
+    round_format = round_row["format"]
+    if round_format == "draw" and len(players) % 2 == 1:
+        players.pop()
+    if len(players) < 2:
+        conn.execute("UPDATE rounds SET status = 'finished' WHERE id = ?", (round_row["id"],))
+        return
+
+    # Shuffle before the (stable) rating sort so equally rated players — everybody, in a
+    # brand-new league — are drawn at random rather than in signup order.
+    random.shuffle(players)
+    players.sort(key=lambda user_id: get_rating(conn, user_id, round_row["sport"]), reverse=True)
+    mail_users(
+        conn, players, "round_drawn", n=round_row["number"], sport=round_row["sport"], play_day=round_row["play_deadline"]
+    )
+
+    if round_format == "knockout":
+        size = 1 << (len(players) - 1).bit_length()     # next power of two >= player count
+        entrants = [players[seed - 1] if seed <= len(players) else None for seed in bracket_order(size)]
+        create_knockout_stage(conn, round_row, 1, entrants)
+        return
+
+    if round_format == "groups":
+        for group_no, group in enumerate(split_into_groups(players, round_row["group_size"])):
+            for player_a, player_b in combinations(group, 2):
+                conn.execute(
+                    "INSERT INTO pairings (round_id, player_a_id, player_b_id, group_no) VALUES (?, ?, ?, ?)",
+                    (round_row["id"], player_a, player_b, group_no),
+                )
+        return
+
+    recent_opponents: dict = {}
+    for row in conn.execute(
+        "SELECT pairings.player_a_id, pairings.player_b_id FROM pairings "
+        "JOIN rounds ON rounds.id = pairings.round_id "
+        "WHERE rounds.venue_id = ? AND rounds.sport = ? AND rounds.number >= ? "
+        "AND pairings.player_b_id IS NOT NULL",
+        (round_row["venue_id"], round_row["sport"], round_row["number"] - REMATCH_AVOID_ROUNDS),
+    ).fetchall():
+        recent_opponents.setdefault(row["player_a_id"], set()).add(row["player_b_id"])
+        recent_opponents.setdefault(row["player_b_id"], set()).add(row["player_a_id"])
+
+    for player_a, player_b in pair_players(players, recent_opponents):
+        conn.execute(
+            "INSERT INTO pairings (round_id, player_a_id, player_b_id) VALUES (?, ?, ?)",
+            (round_row["id"], player_a, player_b),
         )
 
-    slot_iter = iter(slots)
-    for round_fixtures in combined_rounds:
-        for group_id, player_a, player_b in round_fixtures:
-            slot_time, court = next(slot_iter)
-            conn.execute(
-                "INSERT INTO league_fixtures (group_id, player_a_id, player_b_id, scheduled_at, court, status) "
-                "VALUES (?, ?, ?, ?, ?, 'scheduled')",
-                (group_id, player_a, player_b, iso(slot_time), court),
-            )
-    return total_fixtures
 
-
-def create_walkover_match(conn: sqlite3.Connection, fixture: sqlite3.Row, loser_id: int) -> int:
-    """Creates and immediately confirms a 3-0 forfeit match for a league fixture, called
-    when one side is at fault for a missed fixture. Reuses resolve_match so the league
-    rating, snapshot columns, and confirmation row all go through the tested path.
-    Returns the new match id."""
-    ctx = conn.execute(
-        "SELECT league_seasons.sport, league_seasons.venue_id FROM league_groups "
-        "JOIN league_seasons ON league_seasons.id = league_groups.season_id "
-        "WHERE league_groups.id = ?",
-        (fixture["group_id"],),
-    ).fetchone()
-    winner_id = fixture["player_b_id"] if loser_id == fixture["player_a_id"] else fixture["player_a_id"]
-    target = SPORT_TARGET_POINTS[ctx["sport"]]
-    sets_json = json.dumps([{"reporter_points": target, "opponent_points": 0} for _ in range(3)])
+def advance_rounds(conn: sqlite3.Connection) -> None:
+    """Moves every round whose deadline has passed on to its next state. Like match
+    auto-confirmation this runs both lazily (league endpoints call it before reading) and from
+    the background sweep, so rounds advance even when nobody is using the app."""
     now = iso(now_utc())
+    for row in conn.execute(
+        "SELECT * FROM rounds WHERE status = 'signup' AND signup_deadline <= ?", (now,)
+    ).fetchall():
+        draw_round(conn, row)
+    conn.execute(
+        "UPDATE rounds SET status = 'finished' WHERE status = 'playing' AND format != 'knockout' "
+        "AND play_deadline <= ?",
+        (now,),
+    )
+    # A knockout round finishes itself after its final instead of at a fixed time.
+    for row in conn.execute("SELECT * FROM rounds WHERE status = 'playing' AND format = 'knockout'").fetchall():
+        advance_knockout(conn, row)
+
+
+def get_pairing(conn: sqlite3.Connection, pairing_id: int) -> Optional[sqlite3.Row]:
+    """A pairing plus the fields of its round needed to validate and store its match."""
+    return conn.execute(
+        "SELECT pairings.*, rounds.venue_id, rounds.sport, rounds.format_sets, rounds.status AS round_status, "
+        "rounds.stage AS round_stage "
+        "FROM pairings JOIN rounds ON rounds.id = pairings.round_id WHERE pairings.id = ?",
+        (pairing_id,),
+    ).fetchone()
+
+
+def report_match(
+    conn: sqlite3.Connection, pairing: sqlite3.Row, reporter_id: int, sets: list[dict], created: datetime
+) -> sqlite3.Row:
+    """Stores a pending match for a pairing (a row from get_pairing) and marks the pairing
+    `reported`. The other player becomes the responder who confirms or disputes it. The caller
+    is responsible for validating the scoreline."""
+    opponent_id = pairing["player_b_id"] if reporter_id == pairing["player_a_id"] else pairing["player_a_id"]
+    sets_won_reporter = sum(1 for s in sets if s["reporter_points"] > s["opponent_points"])
+    winner_id = reporter_id if sets_won_reporter > len(sets) - sets_won_reporter else opponent_id
     cur = conn.execute(
-        "INSERT INTO matches (sport, reporter_id, opponent_id, winner_id, status, created_at, "
-        "confirm_deadline, sets_json, venue_id, league_fixture_id, is_walkover) "
-        "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, 1)",
-        (ctx["sport"], winner_id, loser_id, winner_id, now, now, sets_json, ctx["venue_id"], fixture["id"]),
+        "INSERT INTO matches (sport, reporter_id, opponent_id, winner_id, status, created_at, confirm_deadline, "
+        "sets_json, venue_id, pairing_id) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+        (pairing["sport"], reporter_id, opponent_id, winner_id, iso(created),
+         iso(created + timedelta(hours=CONFIRM_WINDOW_HOURS)), json.dumps(sets), pairing["venue_id"], pairing["id"]),
     )
     match_id = cur.lastrowid
     conn.execute(
-        "INSERT INTO confirmations (match_id, responder_id, action) VALUES (?, ?, 'pending')",
-        (match_id, loser_id),
+        "INSERT INTO confirmations (match_id, responder_id, action) VALUES (?, ?, 'pending')", (match_id, opponent_id)
     )
-    row = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
-    resolve_match(conn, row, "confirmed")
-    # resolve_match marks the fixture 'played'; a forfeit needs the more specific status.
-    walkover_status = "walkover_a" if loser_id == fixture["player_a_id"] else "walkover_b"
-    conn.execute("UPDATE league_fixtures SET status = ? WHERE id = ?", (walkover_status, fixture["id"]))
-    return match_id
+    conn.execute("UPDATE pairings SET status = 'reported', match_id = ? WHERE id = ?", (match_id, pairing["id"]))
+    return conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
 
 
-def resolve_fixture_if_overdue(conn: sqlite3.Connection, fixture: sqlite3.Row, force: bool = False) -> sqlite3.Row:
-    """Lazily resolves a scheduled fixture whose grace window has passed: a walkover for
-    whichever side had a reschedule request declined, or a mutual walkover — a loss for
-    both in the standings, no rating change either way, since Elo is zero-sum and can't
-    dock both players in one match — if neither side acted. force=True skips the grace
-    window (used when a season is finished early with fixtures still outstanding)."""
-    if fixture["status"] != "scheduled":
-        return fixture
-    deadline = parse_iso(fixture["scheduled_at"]) + timedelta(hours=FIXTURE_GRACE_HOURS)
-    if not force and now_utc() < deadline:
-        return fixture
-
-    declined = conn.execute(
-        "SELECT DISTINCT requester_id FROM league_reschedules WHERE fixture_id = ? AND status = 'declined'",
-        (fixture["id"],),
-    ).fetchall()
-    at_fault_ids = {r["requester_id"] for r in declined}
-
-    if at_fault_ids == {fixture["player_a_id"]}:
-        create_walkover_match(conn, fixture, fixture["player_a_id"])
-    elif at_fault_ids == {fixture["player_b_id"]}:
-        create_walkover_match(conn, fixture, fixture["player_b_id"])
-    else:
-        conn.execute(
-            "UPDATE league_fixtures SET status = 'walkover_both', resolved_at = ? WHERE id = ?",
-            (iso(now_utc()), fixture["id"]),
-        )
-
-    return conn.execute("SELECT * FROM league_fixtures WHERE id = ?", (fixture["id"],)).fetchone()
-
-
-def sweep_overdue_fixtures(conn: sqlite3.Connection) -> int:
-    cutoff = iso(now_utc() - timedelta(hours=FIXTURE_GRACE_HOURS))
-    rows = conn.execute(
-        "SELECT * FROM league_fixtures WHERE status = 'scheduled' AND scheduled_at <= ?", (cutoff,)
-    ).fetchall()
-    for row in rows:
-        resolve_fixture_if_overdue(conn, row)
-    return len(rows)
-
-
-def league_standings(conn: sqlite3.Connection, group_id: int) -> list:
-    """Per-member league table for a group: played/won/lost plus league rating, sorted
-    by league rating descending (the shared source of truth) rather than by win count."""
-    group = conn.execute("SELECT * FROM league_groups WHERE id = ?", (group_id,)).fetchone()
-    season = conn.execute("SELECT * FROM league_seasons WHERE id = ?", (group["season_id"],)).fetchone()
-    members = conn.execute(
-        "SELECT league_group_members.user_id, users.name FROM league_group_members "
-        "JOIN users ON users.id = league_group_members.user_id WHERE league_group_members.group_id = ?",
-        (group_id,),
-    ).fetchall()
-    fixtures = conn.execute("SELECT * FROM league_fixtures WHERE group_id = ?", (group_id,)).fetchall()
-
-    stats = {m["user_id"]: {"played": 0, "won": 0, "lost": 0} for m in members}
-
-    def record(user_id, won):
-        if user_id not in stats:
-            return
-        stats[user_id]["played"] += 1
-        stats[user_id]["won" if won else "lost"] += 1
-
-    for f in fixtures:
-        a, b = f["player_a_id"], f["player_b_id"]
-        if f["status"] == "walkover_both":
-            record(a, False)
-            record(b, False)
-        elif f["status"] == "walkover_a":
-            record(a, False)
-            record(b, True)
-        elif f["status"] == "walkover_b":
-            record(a, True)
-            record(b, False)
-        elif f["status"] == "played" and f["match_id"]:
-            match = conn.execute("SELECT winner_id FROM matches WHERE id = ?", (f["match_id"],)).fetchone()
-            if match:
-                record(a, match["winner_id"] == a)
-                record(b, match["winner_id"] == b)
-
-    rows = []
-    for m in members:
-        s = stats[m["user_id"]]
-        rows.append({
-            "user_id": m["user_id"],
-            "name": m["name"],
-            "rating": get_rating(conn, m["user_id"], season["sport"], scope="league"),
-            "played": s["played"],
-            "won": s["won"],
-            "lost": s["lost"],
-        })
-    rows.sort(key=lambda r: r["rating"], reverse=True)
-    for i, r in enumerate(rows):
-        r["rank"] = i + 1
-    return rows
 
 
 # --------------------------------------------------------------------------
@@ -936,18 +1054,21 @@ def create_session(conn: sqlite3.Connection, user_id: int) -> tuple[str, str]:
     return token, iso(expires)
 
 
+def bearer_token(authorization: Optional[str]) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Missing or malformed Authorization header")
+    return authorization.removeprefix("Bearer ").strip()
+
+
 def current_user(
     authorization: Optional[str] = Header(default=None),
     conn: sqlite3.Connection = Depends(db_dep),
 ) -> sqlite3.Row:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Missing or malformed Authorization header")
-    token = authorization.removeprefix("Bearer ").strip()
     row = conn.execute(
         "SELECT sessions.*, users.id as uid, users.name, users.email "
         "FROM sessions JOIN users ON users.id = sessions.user_id "
-        "WHERE token = ?",
-        (token,),
+        "WHERE token = ? AND users.removed_at IS NULL",
+        (bearer_token(authorization),),
     ).fetchone()
     if row is None:
         raise HTTPException(401, "Invalid token")
@@ -961,9 +1082,34 @@ def require_admin(user: sqlite3.Row) -> None:
         raise HTTPException(403, "Only a venue admin can change this")
 
 
+def other_member(conn: sqlite3.Connection, admin: sqlite3.Row, user_id: int) -> sqlite3.Row:
+    """Another player of the admin's club, for the things an admin may do to an account."""
+    require_admin(admin)
+    row = conn.execute(
+        "SELECT * FROM users WHERE id = ? AND venue_id = ? AND removed_at IS NULL", (user_id, admin["venue_id"])
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Player not found")
+    if row["id"] == admin["id"]:
+        raise HTTPException(400, "You can't do this to your own account")
+    return row
+
+
+# e-mail -> times of its recent wrong passwords
+# ponytail: kept in memory (one process, forgotten on restart) and counted per e-mail, so
+# somebody can lock a player out for a quarter of an hour by guessing. Count per client
+# address as well once the app sits behind a proxy that passes it on.
+_login_failures: dict = {}
+# e-mail -> when a reset link was last mailed to it, so the form can't be used to flood an inbox
+_reset_mails: dict = {}
+
+
 # --------------------------------------------------------------------------
 # schemas (request/response)
 # --------------------------------------------------------------------------
+
+Lang = Literal["cs", "en"]
+
 
 class VenueRegisterRequest(BaseModel):
     venue_name: str = Field(min_length=1, max_length=100)
@@ -974,20 +1120,59 @@ class VenueRegisterRequest(BaseModel):
     address: Optional[str] = Field(default=None, max_length=200)
     latitude: Optional[float] = Field(default=None, ge=-90, le=90)
     longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+    lang: Lang = "cs"                # the language the form was filled in; e-mails follow it
 
 
 class RegisterRequest(BaseModel):
-    venue_id: int
+    invite_code: str = Field(min_length=1, max_length=20)   # the club's code, from its admin
     name: str = Field(min_length=1, max_length=100)
     email: EmailStr
     password: str = Field(min_length=8, max_length=200)
     phone: Optional[str] = Field(default=None, max_length=30)
+    lang: Lang = "cs"
+
+
+class EmailRequest(BaseModel):
+    email: EmailStr
+
+
+class TokenRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=200)
+
+
+class PasswordResetRequest(TokenRequest):
+    new_password: str = Field(min_length=8, max_length=200)
+
+
+class ProfileUpdateRequest(BaseModel):
+    lang: Lang
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
     venue_id: Optional[int] = None   # disambiguates when the same email exists at multiple venues
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=200)
+
+
+class AdminPlayerOut(BaseModel):
+    """What the club's admin sees of a member."""
+    id: int
+    name: str
+    email: EmailStr
+    phone: Optional[str]
+    role: str
+    created_at: str
+
+
+class PlayerOut(BaseModel):
+    """What other players at the venue may see of a user: no contact details."""
+    id: int
+    name: str
 
 
 class UserOut(BaseModel):
@@ -997,6 +1182,8 @@ class UserOut(BaseModel):
     role: str
     venue_id: int
     created_at: str
+    lang: str
+    email_verified: bool
 
 
 class VenueOut(BaseModel):
@@ -1004,14 +1191,10 @@ class VenueOut(BaseModel):
     name: str
     slug: str
     enabled_sports: list[str]
-    enabled_features: list[str]
     address: Optional[str]
     latitude: Optional[float]
     longitude: Optional[float]
-    court_counts: dict[str, int]
-    open_time: str
-    close_time: str
-    slot_minutes: int
+    invite_code: Optional[str] = None   # only sent to the club's admin
 
 
 class VenueSummaryOut(BaseModel):
@@ -1026,10 +1209,6 @@ class VenueSportsUpdateRequest(BaseModel):
     enabled_sports: list[SportLiteral] = Field(min_length=1)
 
 
-class VenueFeaturesUpdateRequest(BaseModel):
-    enabled_features: list[FeatureLiteral]
-
-
 class RatingOut(BaseModel):
     sport: str
     rating: float
@@ -1042,6 +1221,7 @@ class UserProfileOut(UserOut):
 
 class LoginResponse(BaseModel):
     choose_venue: bool = False
+    verify_email: bool = False       # the account exists but its e-mail isn't confirmed yet: no token
     token: Optional[str] = None
     expires_at: Optional[str] = None
     user: Optional[UserOut] = None
@@ -1054,8 +1234,7 @@ class SetScore(BaseModel):
 
 
 class MatchCreateRequest(BaseModel):
-    sport: SportLiteral
-    opponent_id: int
+    pairing_id: int
     sets: list[SetScore] = Field(min_length=1, max_length=5)
 
 
@@ -1075,94 +1254,10 @@ class MatchOut(BaseModel):
     rating_winner_after: Optional[float]
     rating_loser_before: Optional[float]
     rating_loser_after: Optional[float]
-    league_fixture_id: Optional[int]
-    is_walkover: bool
+    pairing_id: Optional[int]
 
 
-class LadderEntryOut(BaseModel):
-    user_id: int
-    name: str
-    rating: float
-    matches_played: int
-    rank: int
-
-
-class AvailabilityRequest(BaseModel):
-    sport: SportLiteral
-
-
-class AvailabilityOut(BaseModel):
-    sport: str
-    expires_at: str
-
-
-class MatchmakingCandidateOut(BaseModel):
-    user_id: int
-    name: str
-    rating: float
-    matches_played: int
-    rating_diff: float
-
-
-class SwipeRequest(BaseModel):
-    target_user_id: int
-    direction: Literal["like", "pass"]
-
-
-class ConnectionOut(BaseModel):
-    sport: str
-    user_id: int
-    name: str
-    email: EmailStr
-    phone: Optional[str]
-    rating: float
-
-
-class SwipeResponse(BaseModel):
-    matched: bool
-    connection: Optional[ConnectionOut] = None
-
-
-class VenueSchedulingUpdateRequest(BaseModel):
-    court_counts: dict[SportLiteral, int]
-    open_time: str
-    close_time: str
-    slot_minutes: int = Field(ge=5)
-
-
-class VenueSchedulingOut(BaseModel):
-    court_counts: dict[str, int]
-    open_time: str
-    close_time: str
-    slot_minutes: int
-
-
-class LeagueSeasonCreateRequest(BaseModel):
-    sport: SportLiteral
-    ends_at: str
-    format_sets: int = Field(default=DEFAULT_LEAGUE_FORMAT_SETS, ge=1, le=5)
-
-
-class LeagueSeasonPreviewOut(BaseModel):
-    sport: str
-    eligible_count: int
-    group_sizes: list[int]
-    fixture_count: int
-    slot_count: int
-    feasible: bool
-
-
-class LeagueSeasonOut(BaseModel):
-    id: int
-    sport: str
-    status: str
-    format_sets: int
-    starts_at: str
-    ends_at: str
-    created_at: str
-
-
-class LeagueStandingOut(BaseModel):
+class StandingOut(BaseModel):
     user_id: int
     name: str
     rating: float
@@ -1172,72 +1267,81 @@ class LeagueStandingOut(BaseModel):
     rank: int
 
 
-class LeagueGroupSummaryOut(BaseModel):
+class RoundCreateRequest(BaseModel):
+    sport: SportLiteral
+    signup_deadline: str
+    play_deadline: str
+    format_sets: Literal[1, 3, 5] = DEFAULT_LEAGUE_FORMAT_SETS
+    format: RoundFormat = "draw"
+    # Groups format only. At least 3 so balancing can never leave a player alone in a group.
+    group_size: int = Field(default=DEFAULT_GROUP_SIZE, ge=3, le=8)
+
+
+class RoundUpdateRequest(BaseModel):
+    signup_deadline: Optional[str] = None
+    play_deadline: Optional[str] = None
+
+
+class OpponentContactOut(BaseModel):
+    email: EmailStr
+    phone: Optional[str]
+
+
+class PairingOut(BaseModel):
     id: int
-    name: str
-
-
-class LeagueGroupOut(BaseModel):
-    id: int
-    name: str
-    standings: list[LeagueStandingOut]
-
-
-class LeagueSlotOut(BaseModel):
-    starts_at: str
-    court: int
-
-
-class LeaguePendingRescheduleOut(BaseModel):
-    id: int
-    requester_id: int
-    proposed_slots: list[LeagueSlotOut]
-
-
-class LeagueFixtureOut(BaseModel):
-    id: int
-    group_id: int
     player_a_id: int
     player_a_name: str
-    player_b_id: int
-    player_b_name: str
-    scheduled_at: str
-    court: int
+    player_b_id: Optional[int]       # None for a knockout bye
+    player_b_name: Optional[str]
+    group: Optional[str]             # 'A', 'B', ... in a groups round, else None
+    stage: Optional[int]             # knockout only
+    slot: Optional[int]              # knockout only
+    # open | reported | played | bye, plus `unplayed`: derived (never stored) for a pairing
+    # still open after its round or knockout stage ended.
     status: str
     match_id: Optional[int]
-    pending_reschedule: Optional[LeaguePendingRescheduleOut] = None
+    winner_id: Optional[int]         # set once the match is confirmed
+    # Only on the requesting user's own pairings: how to reach the opponent.
+    opponent_contact: Optional[OpponentContactOut] = None
 
 
-class LeagueCurrentOut(BaseModel):
-    season: Optional[LeagueSeasonOut] = None
-    group: Optional[LeagueGroupOut] = None
-    other_groups: list[LeagueGroupSummaryOut] = []
-    my_fixtures: list[LeagueFixtureOut] = []
+class GroupStandingOut(BaseModel):
+    user_id: int
+    name: str
+    played: int
+    won: int
+    lost: int
 
 
-class LeagueRescheduleRequest(BaseModel):
-    proposed_slots: list[LeagueSlotOut] = Field(min_length=1, max_length=5)
+class GroupOut(BaseModel):
+    name: str
+    standings: list[GroupStandingOut]
 
 
-class LeagueRescheduleRespondRequest(BaseModel):
-    accept: bool
-    accepted_slot: Optional[LeagueSlotOut] = None
-
-
-class LeagueRescheduleOut(BaseModel):
+class RoundOut(BaseModel):
     id: int
-    fixture_id: int
-    requester_id: int
-    proposed_slots: list[LeagueSlotOut]
-    status: str
-    accepted_slot: Optional[LeagueSlotOut]
+    sport: str
+    number: int
+    status: str                      # signup | playing | finished
+    format: str                      # draw | groups | knockout
+    group_size: Optional[int]
+    stage: Optional[int]             # knockout only: stage being played
+    stage_deadline: Optional[str]
+    signup_deadline: str
+    play_deadline: str
+    format_sets: int
+    signup_count: int
+    signed_up: bool                  # is the requesting user signed up?
+    signups: list[PlayerOut]         # who is in so far; only while signup is open
+    pairings: list[PairingOut]
+    groups: list[GroupOut]           # group tables, strongest group first; empty in a draw round
 
 
 # --------------------------------------------------------------------------
 # app
 # --------------------------------------------------------------------------
 
-app = FastAPI(title="Rally", description="Single-venue racket-sports ladder backend")
+app = FastAPI(title="Rally", description="Racket-sports club league backend")
 
 _sweep_task: Optional[asyncio.Task] = None
 
@@ -1248,8 +1352,9 @@ def _sweep_once() -> int:
 
 
 async def auto_confirm_loop():
-    """Background loop: periodically resolves pending matches past their 24h deadline,
-    so auto-confirmation doesn't depend on someone happening to hit a GET /matches endpoint."""
+    """Background loop: periodically resolves pending matches past their 24h deadline and
+    advances league rounds past theirs (draw, finish), so neither depends on someone
+    happening to hit the API."""
     while True:
         try:
             resolved = await asyncio.to_thread(_sweep_once)
@@ -1281,16 +1386,15 @@ def row_to_user_out(row: sqlite3.Row) -> UserOut:
     return UserOut(
         id=row["id"], name=row["name"], email=row["email"],
         role=row["role"], venue_id=row["venue_id"], created_at=row["created_at"],
+        lang=row["lang"], email_verified=bool(row["email_verified_at"]),
     )
 
 
-def row_to_venue_out(conn: sqlite3.Connection, row: sqlite3.Row) -> VenueOut:
+def row_to_venue_out(row: sqlite3.Row, user: sqlite3.Row) -> VenueOut:
     return VenueOut(
         id=row["id"], name=row["name"], slug=row["slug"], enabled_sports=json.loads(row["enabled_sports"]),
-        enabled_features=json.loads(row["enabled_features"]),
         address=row["address"], latitude=row["latitude"], longitude=row["longitude"],
-        court_counts=get_all_court_counts(conn, row["id"]), open_time=row["open_time"],
-        close_time=row["close_time"], slot_minutes=row["slot_minutes"],
+        invite_code=row["invite_code"] if user["role"] == "admin" else None,
     )
 
 
@@ -1300,19 +1404,30 @@ def row_to_match_out(row: sqlite3.Row) -> MatchOut:
     return MatchOut(**fields)
 
 
-def row_to_reschedule_out(row: sqlite3.Row) -> LeagueRescheduleOut:
-    return LeagueRescheduleOut(
-        id=row["id"], fixture_id=row["fixture_id"], requester_id=row["requester_id"],
-        proposed_slots=json.loads(row["proposed_slots_json"]),
-        status=row["status"],
-        accepted_slot=json.loads(row["accepted_slot"]) if row["accepted_slot"] else None,
-    )
+def start_account(conn: sqlite3.Connection, user_id: int) -> LoginResponse:
+    """The end of both registrations. With mail on, the new user first has to open the link
+    we send them (verify_email, no token); otherwise they are signed in straight away."""
+    ensure_ratings_rows(conn, user_id)
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row["email_verified_at"]:
+        send_link(conn, row, "verify")
+        return LoginResponse(verify_email=True)
+    token, expires_at = create_session(conn, user_id)
+    return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
+
+
+@app.get("/meta")
+def meta():
+    """What the sign-in page needs to know before anybody is signed in."""
+    return {"mail": MAIL_ON, "venue_signup": VENUE_SIGNUP_OPEN}
 
 
 # ---- venues ----
 
 @app.post("/venues/register", response_model=LoginResponse, status_code=201)
 def register_venue(body: VenueRegisterRequest, conn: sqlite3.Connection = Depends(db_dep)):
+    if not VENUE_SIGNUP_OPEN:
+        raise HTTPException(403, "Registering new clubs is switched off")
     existing_venue = conn.execute(
         "SELECT id FROM venues WHERE name = ? COLLATE NOCASE", (body.venue_name,)
     ).fetchone()
@@ -1320,31 +1435,19 @@ def register_venue(body: VenueRegisterRequest, conn: sqlite3.Connection = Depend
         raise HTTPException(409, "A venue with this name already exists")
     slug = unique_venue_slug(conn, body.venue_name)
     cur = conn.execute(
-        "INSERT INTO venues (name, slug, enabled_sports, address, latitude, longitude, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (body.venue_name, slug, json.dumps(list(SPORTS)), body.address or None, body.latitude, body.longitude, iso(now_utc())),
+        "INSERT INTO venues (name, slug, enabled_sports, address, latitude, longitude, created_at, invite_code) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (body.venue_name, slug, json.dumps(list(SPORTS)), body.address or None, body.latitude, body.longitude,
+         iso(now_utc()), new_invite_code(conn)),
     )
     venue_id = cur.lastrowid
     cur = conn.execute(
-        "INSERT INTO users (name, email, password_hash, phone, venue_id, role, auth_provider, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 'admin', 'password', ?)",
-        (body.name, body.email, hash_password(body.password), body.phone or None, venue_id, iso(now_utc())),
+        "INSERT INTO users (name, email, password_hash, phone, venue_id, role, auth_provider, created_at, lang, "
+        "email_verified_at) VALUES (?, ?, ?, ?, ?, 'admin', 'password', ?, ?, ?)",
+        (body.name, body.email, hash_password(body.password), body.phone or None, venue_id, iso(now_utc()),
+         body.lang, None if MAIL_ON else iso(now_utc())),
     )
-    user_id = cur.lastrowid
-    ensure_ratings_rows(conn, user_id)
-    row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-    token, expires_at = create_session(conn, user_id)
-    return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
-
-
-@app.get("/venues", response_model=list[VenueSummaryOut])
-def search_venues(q: str = "", conn: sqlite3.Connection = Depends(db_dep)):
-    like = f"%{q.strip()}%"
-    rows = conn.execute("SELECT * FROM venues WHERE name LIKE ? ORDER BY name LIMIT 20", (like,)).fetchall()
-    return [
-        VenueSummaryOut(id=r["id"], name=r["name"], address=r["address"], latitude=r["latitude"], longitude=r["longitude"])
-        for r in rows
-    ]
+    return start_account(conn, cur.lastrowid)
 
 
 @app.get("/venue", response_model=VenueOut)
@@ -1352,7 +1455,7 @@ def get_my_venue(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connec
     row = conn.execute("SELECT * FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()
     if row is None:
         raise HTTPException(404, "Venue not found")
-    return row_to_venue_out(conn, row)
+    return row_to_venue_out(row, user)
 
 
 @app.patch("/venue/sports", response_model=VenueOut)
@@ -1368,79 +1471,58 @@ def update_venue_sports(
         (json.dumps(body.enabled_sports), user["venue_id"]),
     )
     row = conn.execute("SELECT * FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()
-    return row_to_venue_out(conn, row)
+    return row_to_venue_out(row, user)
 
 
-@app.patch("/venue/features", response_model=VenueOut)
-def update_venue_features(
-    body: VenueFeaturesUpdateRequest,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
+@app.post("/venue/invite-code", response_model=VenueOut)
+def renew_invite_code(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """Replaces the club's invite code, for when the old one got to somebody it shouldn't have."""
     require_admin(user)
-    conn.execute(
-        "UPDATE venues SET enabled_features = ? WHERE id = ?",
-        (json.dumps(body.enabled_features), user["venue_id"]),
-    )
+    conn.execute("UPDATE venues SET invite_code = ? WHERE id = ?", (new_invite_code(conn), user["venue_id"]))
     row = conn.execute("SELECT * FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()
-    return row_to_venue_out(conn, row)
-
-
-@app.patch("/venue/scheduling", response_model=VenueSchedulingOut)
-def update_venue_scheduling(
-    body: VenueSchedulingUpdateRequest,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
-    require_admin(user)
-    if any(count < 1 for count in body.court_counts.values()):
-        raise HTTPException(400, "Court count must be at least 1")
-    conn.execute(
-        "UPDATE venues SET open_time = ?, close_time = ?, slot_minutes = ? WHERE id = ?",
-        (body.open_time, body.close_time, body.slot_minutes, user["venue_id"]),
-    )
-    for sport, count in body.court_counts.items():
-        conn.execute(
-            "INSERT INTO venue_sport_courts (venue_id, sport, court_count) VALUES (?, ?, ?) "
-            "ON CONFLICT(venue_id, sport) DO UPDATE SET court_count = excluded.court_count",
-            (user["venue_id"], sport, count),
-        )
-    row = conn.execute("SELECT * FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()
-    return VenueSchedulingOut(
-        court_counts=get_all_court_counts(conn, user["venue_id"]), open_time=row["open_time"],
-        close_time=row["close_time"], slot_minutes=row["slot_minutes"],
-    )
+    return row_to_venue_out(row, user)
 
 
 # ---- auth ----
 
-@app.post("/auth/register", response_model=UserOut, status_code=201)
+@app.post("/auth/register", response_model=LoginResponse, status_code=201)
 def register(body: RegisterRequest, conn: sqlite3.Connection = Depends(db_dep)):
-    venue = conn.execute("SELECT id FROM venues WHERE id = ?", (body.venue_id,)).fetchone()
+    """Joins a club. There is no public list of clubs: the invite code both finds the club and
+    proves the admin let this person in."""
+    venue = conn.execute(
+        "SELECT id FROM venues WHERE invite_code = ?", (body.invite_code.strip().upper(),)
+    ).fetchone()
     if venue is None:
-        raise HTTPException(404, "Venue not found")
+        raise HTTPException(404, "No club has this invite code")
     existing = conn.execute(
-        "SELECT id FROM users WHERE email = ? AND venue_id = ?", (body.email, body.venue_id)
+        "SELECT id FROM users WHERE email = ? AND venue_id = ?", (body.email, venue["id"])
     ).fetchone()
     if existing:
         raise HTTPException(409, "You've already registered at this venue")
     cur = conn.execute(
-        "INSERT INTO users (name, email, password_hash, phone, venue_id, role, auth_provider, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 'player', 'password', ?)",
-        (body.name, body.email, hash_password(body.password), body.phone or None, body.venue_id, iso(now_utc())),
+        "INSERT INTO users (name, email, password_hash, phone, venue_id, role, auth_provider, created_at, lang, "
+        "email_verified_at) VALUES (?, ?, ?, ?, ?, 'player', 'password', ?, ?, ?)",
+        (body.name, body.email, hash_password(body.password), body.phone or None, venue["id"], iso(now_utc()),
+         body.lang, None if MAIL_ON else iso(now_utc())),
     )
-    user_id = cur.lastrowid
-    ensure_ratings_rows(conn, user_id)
-    row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-    return row_to_user_out(row)
+    return start_account(conn, cur.lastrowid)
 
 
 @app.post("/auth/login", response_model=LoginResponse)
 def login(body: LoginRequest, conn: sqlite3.Connection = Depends(db_dep)):
-    rows = conn.execute("SELECT * FROM users WHERE email = ?", (body.email,)).fetchall()
+    key = body.email.lower()
+    since = now_utc() - timedelta(minutes=LOGIN_WINDOW_MINUTES)
+    failures = [at for at in _login_failures.get(key, []) if at > since]
+    if len(failures) >= LOGIN_MAX_FAILURES:
+        raise HTTPException(429, "Too many wrong passwords, try again in a few minutes")
+    rows = conn.execute("SELECT * FROM users WHERE email = ? AND removed_at IS NULL", (body.email,)).fetchall()
     matches = [r for r in rows if r["password_hash"] and verify_password(body.password, r["password_hash"])]
     if not matches:
+        if len(_login_failures) > 10_000:   # somebody is spraying addresses; don't let the dict grow
+            _login_failures.clear()
+        _login_failures[key] = failures + [now_utc()]
         raise HTTPException(401, "Invalid email or password")
+    _login_failures.pop(key, None)
 
     if body.venue_id is not None:
         matches = [m for m in matches if m["venue_id"] == body.venue_id]
@@ -1457,8 +1539,61 @@ def login(body: LoginRequest, conn: sqlite3.Connection = Depends(db_dep)):
         return LoginResponse(choose_venue=True, venues=venues)
 
     row = matches[0]
+    if MAIL_ON and not row["email_verified_at"]:
+        # Not an error response: an exception would roll the new link back out of the database.
+        send_link(conn, row, "verify")
+        return LoginResponse(verify_email=True)
     token, expires_at = create_session(conn, row["id"])
     return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
+
+
+@app.post("/auth/verify-email", response_model=LoginResponse)
+def verify_email(body: TokenRequest, conn: sqlite3.Connection = Depends(db_dep)):
+    """Opened from the confirmation e-mail: confirms the address and signs the user in."""
+    user = use_email_token(conn, body.token, "verify")
+    conn.execute("UPDATE users SET email_verified_at = ? WHERE id = ?", (iso(now_utc()), user["id"]))
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    token, expires_at = create_session(conn, row["id"])
+    return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
+
+
+@app.post("/auth/forgot-password", status_code=204)
+def forgot_password(body: EmailRequest, conn: sqlite3.Connection = Depends(db_dep)):
+    """Mails a reset link to every account with this address (one per club). Always answers
+    the same, so nobody can use it to find out who is registered."""
+    if not MAIL_ON:
+        raise HTTPException(503, "This server can't send e-mail")
+    key = body.email.lower()
+    if key in _reset_mails and _reset_mails[key] > now_utc() - timedelta(minutes=5):
+        return
+    if len(_reset_mails) > 10_000:
+        _reset_mails.clear()
+    _reset_mails[key] = now_utc()
+    for user in conn.execute(
+        "SELECT * FROM users WHERE email = ? AND removed_at IS NULL AND password_hash IS NOT NULL", (body.email,)
+    ).fetchall():
+        send_link(conn, user, "reset")
+
+
+@app.post("/auth/reset-password", response_model=LoginResponse)
+def reset_password(body: PasswordResetRequest, conn: sqlite3.Connection = Depends(db_dep)):
+    """Opened from the reset e-mail: sets the new password, signs every device out and this
+    one in. Getting the mail also proves the address, so it counts as confirmed."""
+    user = use_email_token(conn, body.token, "reset")
+    conn.execute(
+        "UPDATE users SET password_hash = ?, email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?",
+        (hash_password(body.new_password), iso(now_utc()), user["id"]),
+    )
+    conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+    _login_failures.pop(user["email"].lower(), None)
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    token, expires_at = create_session(conn, row["id"])
+    return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
+
+
+@app.post("/auth/logout", status_code=204)
+def logout(authorization: Optional[str] = Header(default=None), conn: sqlite3.Connection = Depends(db_dep)):
+    conn.execute("DELETE FROM sessions WHERE token = ?", (bearer_token(authorization),))
 
 
 # ---- users ----
@@ -1468,20 +1603,66 @@ def get_me(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection =
     return _profile(conn, user)
 
 
-@app.get("/users", response_model=list[UserOut])
+@app.get("/users", response_model=list[PlayerOut])
 def list_users(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    rows = conn.execute("SELECT * FROM users WHERE venue_id = ? ORDER BY name", (user["venue_id"],)).fetchall()
-    return [row_to_user_out(r) for r in rows]
+    rows = conn.execute("SELECT id, name FROM users WHERE venue_id = ? ORDER BY name", (user["venue_id"],)).fetchall()
+    return [PlayerOut(id=r["id"], name=r["name"]) for r in rows]
 
 
-@app.get("/users/{user_id}", response_model=UserProfileOut)
-def get_user(user_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    row = conn.execute(
-        "SELECT * FROM users WHERE id = ? AND venue_id = ?", (user_id, user["venue_id"])
-    ).fetchone()
-    if row is None:
-        raise HTTPException(404, "User not found")
-    return _profile(conn, row)
+@app.patch("/users/me", status_code=204)
+def update_profile(body: ProfileUpdateRequest, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """The app tells the server which language the user reads it in; e-mails then use it."""
+    conn.execute("UPDATE users SET lang = ? WHERE id = ?", (body.lang, user["id"]))
+
+
+@app.post("/users/me/password", status_code=204)
+def change_password(
+    body: PasswordChangeRequest,
+    authorization: Optional[str] = Header(default=None),
+    user: sqlite3.Row = Depends(current_user),
+    conn: sqlite3.Connection = Depends(db_dep),
+):
+    if not user["password_hash"] or not verify_password(body.current_password, user["password_hash"]):
+        raise HTTPException(403, "The current password is wrong")
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.new_password), user["id"]))
+    # Whoever else was signed in with the old password is signed out; this device stays in.
+    conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (user["id"], bearer_token(authorization)))
+
+
+@app.get("/admin/players", response_model=list[AdminPlayerOut])
+def list_members(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    require_admin(user)
+    rows = conn.execute(
+        "SELECT * FROM users WHERE venue_id = ? AND removed_at IS NULL ORDER BY name", (user["venue_id"],)
+    ).fetchall()
+    return [AdminPlayerOut(**{k: r[k] for k in AdminPlayerOut.model_fields}) for r in rows]
+
+
+@app.post("/users/{user_id}/temporary-password")
+def set_temporary_password(user_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """For a player who forgot theirs: the admin gets a new random password to pass on, and the
+    player is signed out everywhere. The app has no "forgot password" e-mail."""
+    member = other_member(conn, user, user_id)
+    password = secrets.token_urlsafe(9)
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), member["id"]))
+    conn.execute("DELETE FROM sessions WHERE user_id = ?", (member["id"],))
+    return {"password": password}
+
+
+@app.delete("/users/{user_id}", status_code=204)
+def remove_member(user_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """Takes a player out of the club: they can no longer sign in, leave the table and any
+    signup that is still open. Their played matches stay, so other players' history and ratings
+    don't change. Matches they were still due to play simply go unplayed."""
+    # ponytail: in a knockout an unplayed match puts both players out, so removing somebody
+    # mid-bracket costs their opponent the round. Void that pairing into a bye if it happens.
+    member = other_member(conn, user, user_id)
+    conn.execute("UPDATE users SET removed_at = ? WHERE id = ?", (iso(now_utc()), member["id"]))
+    conn.execute("DELETE FROM sessions WHERE user_id = ?", (member["id"],))
+    conn.execute(
+        "DELETE FROM round_signups WHERE user_id = ? AND round_id IN (SELECT id FROM rounds WHERE status = 'signup')",
+        (member["id"],),
+    )
 
 
 def _profile(conn: sqlite3.Connection, user_row: sqlite3.Row) -> UserProfileOut:
@@ -1503,68 +1684,41 @@ def create_match(
     user: sqlite3.Row = Depends(current_user),
     conn: sqlite3.Connection = Depends(db_dep),
 ):
-    if body.opponent_id == user["id"]:
-        raise HTTPException(400, "Cannot log a match against yourself")
-    opponent = conn.execute(
-        "SELECT * FROM users WHERE id = ? AND venue_id = ?", (body.opponent_id, user["venue_id"])
-    ).fetchone()
-    if opponent is None:
-        raise HTTPException(404, "Opponent not found")
-    require_sport_enabled(conn, user["venue_id"], body.sport)
+    """Reports the result of a drawn pairing. Either of the two players may report; the other
+    one then has CONFIRM_WINDOW_HOURS to confirm or dispute before it auto-confirms."""
+    advance_rounds(conn)
+    pairing = get_pairing(conn, body.pairing_id)
+    if pairing is None or pairing["venue_id"] != user["venue_id"]:
+        raise HTTPException(404, "Pairing not found")
+    if user["id"] not in (pairing["player_a_id"], pairing["player_b_id"]):
+        raise HTTPException(403, "Only the two drawn players can report this match")
+    # stage/round_stage are both NULL outside a knockout, so this only bites on a bracket
+    # pairing left over from an earlier stage.
+    if pairing["round_status"] != "playing" or pairing["stage"] != pairing["round_stage"]:
+        raise HTTPException(409, "This round is no longer being played")
+    if pairing["status"] != "open":
+        raise HTTPException(409, "A result has already been reported for this pairing")
 
-    sets_won_reporter = 0
-    sets_won_opponent = 0
-    for s in body.sets:
-        if s.reporter_points == s.opponent_points:
-            raise HTTPException(400, "A set cannot end in a tie")
-        if s.reporter_points > s.opponent_points:
-            sets_won_reporter += 1
-        else:
-            sets_won_opponent += 1
-    if sets_won_reporter == sets_won_opponent:
-        raise HTTPException(400, "Sets are tied, add a deciding set")
-    winner_id = user["id"] if sets_won_reporter > sets_won_opponent else body.opponent_id
+    sets = [s.model_dump() for s in body.sets]
+    if any(s["reporter_points"] == s["opponent_points"] for s in sets):
+        raise HTTPException(400, "A set cannot end in a tie")
+    sets_won_reporter = sum(1 for s in sets if s["reporter_points"] > s["opponent_points"])
+    sets_won_opponent = len(sets) - sets_won_reporter
+    needed = required_set_wins(pairing["format_sets"])
+    if max(sets_won_reporter, sets_won_opponent) != needed or min(sets_won_reporter, sets_won_opponent) >= needed:
+        raise HTTPException(
+            400,
+            f"This round is best of {pairing['format_sets']}: report sets until one side reaches "
+            f"{needed} set wins",
+        )
 
-    fixture = conn.execute(
-        "SELECT league_fixtures.id, league_seasons.format_sets FROM league_fixtures "
-        "JOIN league_groups ON league_groups.id = league_fixtures.group_id "
-        "JOIN league_seasons ON league_seasons.id = league_groups.season_id "
-        "WHERE league_seasons.venue_id = ? AND league_seasons.sport = ? AND league_seasons.status = 'active' "
-        "AND league_fixtures.status = 'scheduled' AND ("
-        "  (league_fixtures.player_a_id = ? AND league_fixtures.player_b_id = ?) "
-        "  OR (league_fixtures.player_a_id = ? AND league_fixtures.player_b_id = ?))",
-        (user["venue_id"], body.sport, user["id"], body.opponent_id, body.opponent_id, user["id"]),
-    ).fetchone()
-    league_fixture_id = fixture["id"] if fixture else None
-
-    if fixture is not None:
-        needed = required_set_wins(fixture["format_sets"])
-        winner_sets = max(sets_won_reporter, sets_won_opponent)
-        loser_sets = min(sets_won_reporter, sets_won_opponent)
-        if winner_sets != needed or loser_sets >= needed:
-            raise HTTPException(
-                400,
-                f"This league season is best of {fixture['format_sets']}: report sets until one side reaches "
-                f"{needed} set wins",
-            )
-
-    created = now_utc()
-    deadline = created + timedelta(hours=CONFIRM_WINDOW_HOURS)
-    sets_json = json.dumps([{"reporter_points": s.reporter_points, "opponent_points": s.opponent_points} for s in body.sets])
-    cur = conn.execute(
-        "INSERT INTO matches (sport, reporter_id, opponent_id, winner_id, status, created_at, confirm_deadline, "
-        "sets_json, venue_id, league_fixture_id) "
-        "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
-        (body.sport, user["id"], body.opponent_id, winner_id, iso(created), iso(deadline), sets_json,
-         user["venue_id"], league_fixture_id),
+    match = report_match(conn, pairing, user["id"], sets, now_utc())
+    opponent = conn.execute("SELECT name FROM users WHERE id = ?", (match["opponent_id"],)).fetchone()
+    mail_users(
+        conn, [match["opponent_id"]], "result_reported", name=user["name"], opponent=opponent["name"],
+        score=f"{sets_won_reporter}:{sets_won_opponent}", hours=CONFIRM_WINDOW_HOURS,
     )
-    match_id = cur.lastrowid
-    conn.execute(
-        "INSERT INTO confirmations (match_id, responder_id, action) VALUES (?, ?, 'pending')",
-        (match_id, body.opponent_id),
-    )
-    row = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
-    return row_to_match_out(row)
+    return row_to_match_out(match)
 
 
 @app.get("/matches", response_model=list[MatchOut])
@@ -1631,527 +1785,297 @@ def dispute_match(match_id: int, user: sqlite3.Row = Depends(current_user), conn
     return row_to_match_out(row)
 
 
-# ---- ladder ----
+@app.post("/matches/{match_id}/void", response_model=MatchOut)
+def void_match(match_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """Lets the admin take back a wrong result, even one that is already confirmed: the rating
+    change is undone and the pairing reopens, so the players can report it again while their
+    round is still being played."""
+    require_admin(user)
+    advance_rounds(conn)
+    row = conn.execute("SELECT * FROM matches WHERE id = ? AND venue_id = ?", (match_id, user["venue_id"])).fetchone()
+    if row is None:
+        raise HTTPException(404, "Match not found")
+    row = resolve_if_expired(conn, row)
+    if row["status"] == "voided":
+        raise HTTPException(409, "Match is already voided")
+    pairing = get_pairing(conn, row["pairing_id"])
+    if pairing is None:
+        raise HTTPException(409, "This match has no pairing to reopen")
+    # A bracket builds each stage from the winners of the one before, so only a result of the
+    # stage being played can still change.
+    if pairing["stage"] is not None and (pairing["round_status"] != "playing" or pairing["stage"] != pairing["round_stage"]):
+        raise HTTPException(409, "The bracket has already moved on from this match")
+    if row["rating_winner_after"] is not None:
+        # ponytail: gives back exactly the points this match moved. Matches played since were
+        # rated from the ratings as they stood and are not recalculated; replay the whole
+        # history if clubs need that.
+        delta = row["rating_winner_after"] - row["rating_winner_before"]
+        loser_id = row["opponent_id"] if row["winner_id"] == row["reporter_id"] else row["reporter_id"]
+        for player_id, change in ((row["winner_id"], -delta), (loser_id, delta)):
+            conn.execute(
+                "UPDATE ratings SET rating = rating + ?, matches_played = matches_played - 1, updated_at = ? "
+                "WHERE user_id = ? AND sport = ?",
+                (change, iso(now_utc()), player_id, row["sport"]),
+            )
+    conn.execute(
+        "UPDATE matches SET status = 'voided', void_reason = 'admin', resolved_at = ?, rating_winner_before = NULL, "
+        "rating_winner_after = NULL, rating_loser_before = NULL, rating_loser_after = NULL WHERE id = ?",
+        (iso(now_utc()), match_id),
+    )
+    conn.execute("UPDATE pairings SET status = 'open', match_id = NULL WHERE id = ?", (pairing["id"],))
+    return row_to_match_out(conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone())
 
-@app.get("/ladder/{sport}", response_model=list[LadderEntryOut])
-def get_ladder(sport: SportLiteral, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "ladder")
+
+# ---- league ----
+
+def group_name(group_no: int) -> str:
+    return chr(ord("A") + group_no) if group_no < 26 else str(group_no + 1)
+
+
+def group_tables(pairing_rows: list) -> list[GroupOut]:
+    """Builds each group's table from a groups round's pairings (every member of a group
+    appears in at least one of them). Only confirmed matches count."""
+    # ponytail: ties on wins fall back to fewer losses, then name. Add head-to-head / set
+    # difference once a club needs a real tie-break (e.g. to decide promotion).
+    tables: dict = {}
+    for p in pairing_rows:
+        if p["group_no"] is None:
+            continue
+        table = tables.setdefault(p["group_no"], {})
+        players = ((p["player_a_id"], p["a_name"]), (p["player_b_id"], p["b_name"]))
+        for user_id, name in players:
+            table.setdefault(user_id, {"user_id": user_id, "name": name, "played": 0, "won": 0, "lost": 0})
+            if p["status"] == "played":
+                table[user_id]["played"] += 1
+                table[user_id]["won" if user_id == p["winner_id"] else "lost"] += 1
+    return [
+        GroupOut(
+            name=group_name(group_no),
+            standings=sorted(table.values(), key=lambda row: (-row["won"], row["lost"], row["name"])),
+        )
+        for group_no, table in sorted(tables.items())
+    ]
+
+
+def round_out(conn: sqlite3.Connection, row: sqlite3.Row, user: sqlite3.Row) -> RoundOut:
+    """A round as the requesting user sees it: all pairings (and group tables) are public
+    within the venue, but contact details are only included on the user's own pairings."""
+    pairing_rows = conn.execute(
+        "SELECT pairings.*, a.name AS a_name, a.email AS a_email, a.phone AS a_phone, "
+        "b.name AS b_name, b.email AS b_email, b.phone AS b_phone, matches.winner_id "
+        "FROM pairings "
+        "JOIN users a ON a.id = pairings.player_a_id "
+        "LEFT JOIN users b ON b.id = pairings.player_b_id "
+        "LEFT JOIN matches ON matches.id = pairings.match_id "
+        "WHERE pairings.round_id = ? ORDER BY pairings.id",
+        (row["id"],),
+    ).fetchall()
+    signups = conn.execute(
+        "SELECT users.id, users.name FROM round_signups JOIN users ON users.id = round_signups.user_id "
+        "WHERE round_signups.round_id = ? ORDER BY round_signups.created_at, users.id",
+        (row["id"],),
+    ).fetchall()
+    signed_up_ids = {r["id"] for r in signups}
+
+    def contact(p: sqlite3.Row) -> Optional[OpponentContactOut]:
+        if p["player_b_id"] is None:
+            return None
+        if user["id"] == p["player_a_id"]:
+            return OpponentContactOut(email=p["b_email"], phone=p["b_phone"])
+        if user["id"] == p["player_b_id"]:
+            return OpponentContactOut(email=p["a_email"], phone=p["a_phone"])
+        return None
+
+    def status(p: sqlite3.Row) -> str:
+        stage_over = p["stage"] is not None and p["stage"] < row["stage"]
+        if p["status"] == "open" and (row["status"] == "finished" or stage_over):
+            return "unplayed"
+        return p["status"]
+
+    return RoundOut(
+        id=row["id"], sport=row["sport"], number=row["number"], status=row["status"],
+        format=row["format"], group_size=row["group_size"],
+        stage=row["stage"], stage_deadline=row["stage_deadline"],
+        signup_deadline=row["signup_deadline"], play_deadline=row["play_deadline"], format_sets=row["format_sets"],
+        signup_count=len(signed_up_ids), signed_up=user["id"] in signed_up_ids,
+        signups=[PlayerOut(id=r["id"], name=r["name"]) for r in signups] if row["status"] == "signup" else [],
+        pairings=[
+            PairingOut(
+                id=p["id"], player_a_id=p["player_a_id"], player_a_name=p["a_name"],
+                player_b_id=p["player_b_id"], player_b_name=p["b_name"],
+                group=group_name(p["group_no"]) if p["group_no"] is not None else None,
+                stage=p["stage"], slot=p["slot"], status=status(p), match_id=p["match_id"],
+                winner_id=p["winner_id"] if p["status"] == "played" else None,
+                opponent_contact=contact(p),
+            )
+            for p in pairing_rows
+        ],
+        groups=group_tables(pairing_rows),
+    )
+
+
+def _load_round(conn: sqlite3.Connection, round_id: int, user: sqlite3.Row) -> sqlite3.Row:
+    advance_rounds(conn)
+    row = conn.execute(
+        "SELECT * FROM rounds WHERE id = ? AND venue_id = ?", (round_id, user["venue_id"])
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Round not found")
+    return row
+
+
+@app.get("/league/rounds", response_model=list[RoundOut])
+def list_rounds(sport: SportLiteral, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """The venue's most recent rounds in one sport, newest first."""
+    require_sport_enabled(conn, user["venue_id"], sport)
+    advance_rounds(conn)
+    rows = conn.execute(
+        "SELECT * FROM rounds WHERE venue_id = ? AND sport = ? ORDER BY number DESC LIMIT 10",
+        (user["venue_id"], sport),
+    ).fetchall()
+    return [round_out(conn, r, user) for r in rows]
+
+
+@app.post("/league/rounds", response_model=RoundOut, status_code=201)
+def open_round(
+    body: RoundCreateRequest,
+    user: sqlite3.Row = Depends(current_user),
+    conn: sqlite3.Connection = Depends(db_dep),
+):
+    require_admin(user)
+    require_sport_enabled(conn, user["venue_id"], body.sport)
+    advance_rounds(conn)
+    # One signup at a time per sport, but it may overlap a round that is still being played,
+    # so players can sign up for the next round while finishing the current one.
+    open_signup = conn.execute(
+        "SELECT 1 FROM rounds WHERE venue_id = ? AND sport = ? AND status = 'signup'",
+        (user["venue_id"], body.sport),
+    ).fetchone()
+    if open_signup:
+        raise HTTPException(409, "Signup for another round is already open for this sport")
+    try:
+        signup_deadline = parse_iso(body.signup_deadline)
+        play_deadline = parse_iso(body.play_deadline)
+    except ValueError:
+        raise HTTPException(400, "Invalid deadline")
+    if signup_deadline <= now_utc():
+        raise HTTPException(400, "Signup deadline must be in the future")
+    if play_deadline <= signup_deadline:
+        raise HTTPException(400, "Play deadline must be after the signup deadline")
+    row = create_round(
+        conn, user["venue_id"], body.sport, signup_deadline, play_deadline, body.format_sets,
+        body.format, body.group_size,
+    )
+    members = conn.execute(
+        "SELECT id FROM users WHERE venue_id = ? AND removed_at IS NULL", (user["venue_id"],)
+    ).fetchall()
+    mail_users(
+        conn, [m["id"] for m in members], "round_open", n=row["number"], sport=row["sport"],
+        signup_day=row["signup_deadline"], play_day=row["play_deadline"],
+    )
+    return round_out(conn, row, user)
+
+
+@app.patch("/league/rounds/{round_id}", response_model=RoundOut)
+def move_round_deadlines(
+    round_id: int,
+    body: RoundUpdateRequest,
+    user: sqlite3.Row = Depends(current_user),
+    conn: sqlite3.Connection = Depends(db_dep),
+):
+    """Lets the admin move a round's deadlines: both while signup is open, the play deadline
+    while the round is being played. A finished round stays finished."""
+    require_admin(user)
+    row = _load_round(conn, round_id, user)
+    if row["status"] == "finished":
+        raise HTTPException(409, "This round is already finished")
+    if body.signup_deadline is not None and row["status"] != "signup":
+        raise HTTPException(409, "Signup for this round is closed")
+    try:
+        signup_deadline = parse_iso(body.signup_deadline or row["signup_deadline"])
+        play_deadline = parse_iso(body.play_deadline or row["play_deadline"])
+    except ValueError:
+        raise HTTPException(400, "Invalid deadline")
+    if row["status"] == "signup" and signup_deadline <= now_utc():
+        raise HTTPException(400, "Signup deadline must be in the future")
+    if play_deadline <= max(signup_deadline, now_utc()):
+        raise HTTPException(400, "Play deadline must be after the signup deadline")
+    conn.execute(
+        "UPDATE rounds SET signup_deadline = ?, play_deadline = ? WHERE id = ?",
+        (iso(signup_deadline), iso(play_deadline), round_id),
+    )
+    if row["stage"] is not None:
+        # The bracket's current stage gets its share of the new time left.
+        first_stage_slots = conn.execute(
+            "SELECT COUNT(*) FROM pairings WHERE round_id = ? AND stage = 1", (round_id,)
+        ).fetchone()[0]
+        entrants = (first_stage_slots >> (row["stage"] - 1)) * 2
+        conn.execute(
+            "UPDATE rounds SET stage_deadline = ? WHERE id = ?", (iso(stage_deadline(play_deadline, entrants)), round_id)
+        )
+    row = conn.execute("SELECT * FROM rounds WHERE id = ?", (round_id,)).fetchone()
+    return round_out(conn, row, user)
+
+
+@app.post("/league/rounds/{round_id}/signup", status_code=204)
+def sign_up_for_round(round_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    row = _load_round(conn, round_id, user)
+    if row["status"] != "signup":
+        raise HTTPException(409, "Signup for this round is closed")
+    conn.execute(
+        "INSERT OR IGNORE INTO round_signups (round_id, user_id, created_at) VALUES (?, ?, ?)",
+        (round_id, user["id"], iso(now_utc())),
+    )
+
+
+@app.delete("/league/rounds/{round_id}/signup", status_code=204)
+def withdraw_from_round(round_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    row = _load_round(conn, round_id, user)
+    if row["status"] != "signup":
+        raise HTTPException(409, "Signup for this round is closed")
+    conn.execute("DELETE FROM round_signups WHERE round_id = ? AND user_id = ?", (round_id, user["id"]))
+
+
+@app.delete("/league/rounds/{round_id}/signups/{user_id}", status_code=204)
+def remove_signup(round_id: int, user_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """Lets the admin take a player off a round before it is drawn."""
+    require_admin(user)
+    row = _load_round(conn, round_id, user)
+    if row["status"] != "signup":
+        raise HTTPException(409, "Signup for this round is closed")
+    conn.execute("DELETE FROM round_signups WHERE round_id = ? AND user_id = ?", (round_id, user_id))
+
+
+@app.post("/league/rounds/{round_id}/draw", response_model=RoundOut)
+def draw_round_now(round_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """Lets the admin close signup and draw early instead of waiting for the deadline."""
+    require_admin(user)
+    row = _load_round(conn, round_id, user)
+    if row["status"] != "signup":
+        raise HTTPException(409, "Signup for this round is closed")
+    draw_round(conn, row)
+    row = conn.execute("SELECT * FROM rounds WHERE id = ?", (round_id,)).fetchone()
+    return round_out(conn, row, user)
+
+
+@app.get("/league/standings", response_model=list[StandingOut])
+def get_standings(sport: SportLiteral, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """The league table: every player at the venue ranked by rating, with their record."""
     require_sport_enabled(conn, user["venue_id"], sport)
     rows = conn.execute(
-        "SELECT ratings.user_id, users.name, ratings.rating, ratings.matches_played "
+        "SELECT ratings.user_id, users.name, ratings.rating, ratings.matches_played, "
+        "(SELECT COUNT(*) FROM matches WHERE matches.winner_id = ratings.user_id AND matches.sport = ratings.sport "
+        " AND matches.status IN ('confirmed', 'auto_confirmed')) AS won "
         "FROM ratings JOIN users ON users.id = ratings.user_id "
-        "WHERE ratings.sport = ? AND users.venue_id = ? "
-        "ORDER BY ratings.rating DESC",
+        "WHERE ratings.sport = ? AND users.venue_id = ? AND users.removed_at IS NULL "
+        "ORDER BY ratings.rating DESC, users.name",
         (sport, user["venue_id"]),
     ).fetchall()
     return [
-        LadderEntryOut(user_id=r["user_id"], name=r["name"], rating=r["rating"], matches_played=r["matches_played"], rank=i + 1)
+        StandingOut(
+            user_id=r["user_id"], name=r["name"], rating=r["rating"], played=r["matches_played"],
+            won=r["won"], lost=r["matches_played"] - r["won"], rank=i + 1,
+        )
         for i, r in enumerate(rows)
     ]
 
-
-# ---- leagues ----
-
-@app.get("/league/participation/me", response_model=list[SportLiteral])
-def get_league_participation(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    rows = conn.execute("SELECT sport FROM league_participation WHERE user_id = ?", (user["id"],)).fetchall()
-    return [row["sport"] for row in rows]
-
-
-@app.post("/league/participation/{sport}", status_code=204)
-def join_league(sport: SportLiteral, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    require_sport_enabled(conn, user["venue_id"], sport)
-    conn.execute("INSERT OR IGNORE INTO league_participation (user_id, sport) VALUES (?, ?)", (user["id"], sport))
-
-
-@app.delete("/league/participation/{sport}", status_code=204)
-def leave_league(sport: SportLiteral, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    conn.execute("DELETE FROM league_participation WHERE user_id = ? AND sport = ?", (user["id"], sport))
-
-def row_to_season_out(row: sqlite3.Row) -> LeagueSeasonOut:
-    return LeagueSeasonOut(
-        id=row["id"], sport=row["sport"], status=row["status"], format_sets=row["format_sets"],
-        starts_at=row["starts_at"], ends_at=row["ends_at"], created_at=row["created_at"],
-    )
-
-
-@app.get("/league/seasons/preview", response_model=LeagueSeasonPreviewOut)
-def preview_league_season(
-    sport: SportLiteral,
-    ends_at: str,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
-    require_admin(user)
-    require_feature_enabled(conn, user["venue_id"], "league")
-    require_sport_enabled(conn, user["venue_id"], sport)
-    try:
-        end_dt = parse_iso(ends_at)
-    except ValueError:
-        raise HTTPException(400, "Invalid ends_at")
-
-    eligible = eligible_league_players(conn, user["venue_id"], sport)
-    groups = split_into_groups(list(eligible), MAX_GROUP_SIZE)
-    fixture_count = sum(len(g) * (len(g) - 1) // 2 for g in groups)
-    venue = conn.execute("SELECT * FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()
-    court_count = get_court_count(conn, user["venue_id"], sport)
-    slots = generate_slots(venue, court_count, now_utc(), end_dt)
-    return LeagueSeasonPreviewOut(
-        sport=sport, eligible_count=len(eligible), group_sizes=[len(g) for g in groups],
-        fixture_count=fixture_count, slot_count=len(slots), feasible=len(slots) >= fixture_count,
-    )
-
-
-@app.post("/league/seasons", response_model=LeagueSeasonOut, status_code=201)
-def create_league_season(
-    body: LeagueSeasonCreateRequest,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
-    require_admin(user)
-    require_feature_enabled(conn, user["venue_id"], "league")
-    require_sport_enabled(conn, user["venue_id"], body.sport)
-    existing = conn.execute(
-        "SELECT id FROM league_seasons WHERE venue_id = ? AND sport = ? AND status = 'active'",
-        (user["venue_id"], body.sport),
-    ).fetchone()
-    if existing:
-        raise HTTPException(409, "A league season is already active for this sport")
-    try:
-        ends_at = parse_iso(body.ends_at)
-    except ValueError:
-        raise HTTPException(400, "Invalid ends_at")
-    starts_at = now_utc()
-    if ends_at <= starts_at:
-        raise HTTPException(400, "ends_at must be in the future")
-
-    eligible = eligible_league_players(conn, user["venue_id"], body.sport)
-    if len(eligible) < 2:
-        raise HTTPException(400, "Need at least 2 players signed up for league to start a season")
-
-    players = []
-    for row in eligible:
-        rating = ensure_league_rating_row(conn, row["user_id"], body.sport)
-        players.append({"user_id": row["user_id"], "rating": rating})
-    players.sort(key=lambda p: p["rating"], reverse=True)
-
-    cur = conn.execute(
-        "INSERT INTO league_seasons (venue_id, sport, status, format_sets, starts_at, ends_at, created_at, created_by) "
-        "VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
-        (user["venue_id"], body.sport, body.format_sets, iso(starts_at), iso(ends_at), iso(starts_at), user["id"]),
-    )
-    season_id = cur.lastrowid
-
-    for i, group_players in enumerate(split_into_groups(players, MAX_GROUP_SIZE)):
-        name = chr(ord("A") + i) if i < 26 else str(i + 1)
-        gcur = conn.execute(
-            "INSERT INTO league_groups (season_id, rank_order, name) VALUES (?, ?, ?)", (season_id, i, name)
-        )
-        group_id = gcur.lastrowid
-        for p in group_players:
-            conn.execute(
-                "INSERT INTO league_group_members (group_id, user_id, seed_rating) VALUES (?, ?, ?)",
-                (group_id, p["user_id"], p["rating"]),
-            )
-
-    venue = conn.execute("SELECT * FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()
-    season_row = conn.execute("SELECT * FROM league_seasons WHERE id = ?", (season_id,)).fetchone()
-    # Raises 400 on insufficient capacity; db_dep wraps the whole request in one
-    # transaction, so the season/groups/members inserted above roll back with it.
-    schedule_fixtures(conn, season_row, venue)
-
-    return row_to_season_out(season_row)
-
-
-@app.get("/league/current", response_model=LeagueCurrentOut)
-def get_current_league(
-    sport: SportLiteral,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    require_sport_enabled(conn, user["venue_id"], sport)
-    season_row = conn.execute(
-        "SELECT * FROM league_seasons WHERE venue_id = ? AND sport = ? AND status = 'active'",
-        (user["venue_id"], sport),
-    ).fetchone()
-    if season_row is None:
-        return LeagueCurrentOut()
-
-    my_group_row = conn.execute(
-        "SELECT league_groups.* FROM league_groups "
-        "JOIN league_group_members ON league_group_members.group_id = league_groups.id "
-        "WHERE league_groups.season_id = ? AND league_group_members.user_id = ?",
-        (season_row["id"], user["id"]),
-    ).fetchone()
-
-    all_groups = conn.execute(
-        "SELECT id, name FROM league_groups WHERE season_id = ? ORDER BY rank_order", (season_row["id"],)
-    ).fetchall()
-    other_groups = [
-        LeagueGroupSummaryOut(id=g["id"], name=g["name"])
-        for g in all_groups
-        if not my_group_row or g["id"] != my_group_row["id"]
-    ]
-
-    group_out = None
-    my_fixtures = []
-    if my_group_row:
-        standings = [LeagueStandingOut(**s) for s in league_standings(conn, my_group_row["id"])]
-        group_out = LeagueGroupOut(id=my_group_row["id"], name=my_group_row["name"], standings=standings)
-
-        fixture_rows = conn.execute(
-            "SELECT league_fixtures.*, pa.name AS player_a_name, pb.name AS player_b_name "
-            "FROM league_fixtures "
-            "JOIN users pa ON pa.id = league_fixtures.player_a_id "
-            "JOIN users pb ON pb.id = league_fixtures.player_b_id "
-            "WHERE league_fixtures.group_id = ? "
-            "AND (league_fixtures.player_a_id = ? OR league_fixtures.player_b_id = ?) "
-            "ORDER BY league_fixtures.scheduled_at",
-            (my_group_row["id"], user["id"], user["id"]),
-        ).fetchall()
-        resolved_fixtures = [resolve_fixture_if_overdue(conn, f) for f in fixture_rows]
-        my_fixtures = []
-        for resolved, original in zip(resolved_fixtures, fixture_rows):
-            pending = conn.execute(
-                "SELECT * FROM league_reschedules WHERE fixture_id = ? AND status = 'pending'", (resolved["id"],)
-            ).fetchone()
-            pending_out = (
-                LeaguePendingRescheduleOut(
-                    id=pending["id"], requester_id=pending["requester_id"],
-                    proposed_slots=json.loads(pending["proposed_slots_json"]),
-                )
-                if pending else None
-            )
-            my_fixtures.append(LeagueFixtureOut(
-                id=resolved["id"], group_id=resolved["group_id"], player_a_id=resolved["player_a_id"],
-                player_a_name=original["player_a_name"], player_b_id=resolved["player_b_id"],
-                player_b_name=original["player_b_name"], scheduled_at=resolved["scheduled_at"],
-                court=resolved["court"], status=resolved["status"], match_id=resolved["match_id"],
-                pending_reschedule=pending_out,
-            ))
-
-    return LeagueCurrentOut(
-        season=row_to_season_out(season_row), group=group_out, other_groups=other_groups, my_fixtures=my_fixtures
-    )
-
-
-@app.get("/league/groups/{group_id}", response_model=LeagueGroupOut)
-def get_league_group(group_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    group = conn.execute(
-        "SELECT league_groups.* FROM league_groups "
-        "JOIN league_seasons ON league_seasons.id = league_groups.season_id "
-        "WHERE league_groups.id = ? AND league_seasons.venue_id = ?",
-        (group_id, user["venue_id"]),
-    ).fetchone()
-    if group is None:
-        raise HTTPException(404, "Group not found")
-    standings = [LeagueStandingOut(**s) for s in league_standings(conn, group_id)]
-    return LeagueGroupOut(id=group["id"], name=group["name"], standings=standings)
-
-
-@app.get("/league/slots", response_model=list[LeagueSlotOut])
-def get_league_slots(season_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    season = conn.execute(
-        "SELECT * FROM league_seasons WHERE id = ? AND venue_id = ?", (season_id, user["venue_id"])
-    ).fetchone()
-    if season is None:
-        raise HTTPException(404, "Season not found")
-    venue = conn.execute("SELECT * FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()
-    court_count = get_court_count(conn, user["venue_id"], season["sport"])
-    start = max(now_utc(), parse_iso(season["starts_at"]))
-    all_slots = generate_slots(venue, court_count, start, parse_iso(season["ends_at"]))
-    taken = {
-        (row["scheduled_at"], row["court"])
-        for row in conn.execute(
-            "SELECT league_fixtures.scheduled_at, league_fixtures.court FROM league_fixtures "
-            "JOIN league_groups ON league_groups.id = league_fixtures.group_id "
-            "WHERE league_groups.season_id = ? AND league_fixtures.status IN ('scheduled', 'played')",
-            (season_id,),
-        ).fetchall()
-    }
-    return [LeagueSlotOut(starts_at=iso(t), court=c) for t, c in all_slots if (iso(t), c) not in taken]
-
-
-@app.post("/league/fixtures/{fixture_id}/reschedule", response_model=LeagueRescheduleOut, status_code=201)
-def request_reschedule(
-    fixture_id: int,
-    body: LeagueRescheduleRequest,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    fixture = conn.execute(
-        "SELECT league_fixtures.* FROM league_fixtures "
-        "JOIN league_groups ON league_groups.id = league_fixtures.group_id "
-        "JOIN league_seasons ON league_seasons.id = league_groups.season_id "
-        "WHERE league_fixtures.id = ? AND league_seasons.venue_id = ?",
-        (fixture_id, user["venue_id"]),
-    ).fetchone()
-    if fixture is None:
-        raise HTTPException(404, "Fixture not found")
-    if user["id"] not in (fixture["player_a_id"], fixture["player_b_id"]):
-        raise HTTPException(403, "Only a fixture participant can request a reschedule")
-    if fixture["status"] != "scheduled":
-        raise HTTPException(409, f"Fixture is already {fixture['status']}")
-    existing = conn.execute(
-        "SELECT id FROM league_reschedules WHERE fixture_id = ? AND status = 'pending'", (fixture_id,)
-    ).fetchone()
-    if existing:
-        raise HTTPException(409, "A reschedule request is already pending for this fixture")
-
-    proposed_json = json.dumps([s.model_dump() for s in body.proposed_slots])
-    cur = conn.execute(
-        "INSERT INTO league_reschedules (fixture_id, requester_id, proposed_slots_json, status, created_at) "
-        "VALUES (?, ?, ?, 'pending', ?)",
-        (fixture_id, user["id"], proposed_json, iso(now_utc())),
-    )
-    row = conn.execute("SELECT * FROM league_reschedules WHERE id = ?", (cur.lastrowid,)).fetchone()
-    return row_to_reschedule_out(row)
-
-
-@app.post("/league/reschedules/{reschedule_id}/respond", response_model=LeagueRescheduleOut)
-def respond_to_reschedule(
-    reschedule_id: int,
-    body: LeagueRescheduleRespondRequest,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
-    require_feature_enabled(conn, user["venue_id"], "league")
-    reschedule = conn.execute(
-        "SELECT league_reschedules.*, league_fixtures.player_a_id, league_fixtures.player_b_id "
-        "FROM league_reschedules "
-        "JOIN league_fixtures ON league_fixtures.id = league_reschedules.fixture_id "
-        "JOIN league_groups ON league_groups.id = league_fixtures.group_id "
-        "JOIN league_seasons ON league_seasons.id = league_groups.season_id "
-        "WHERE league_reschedules.id = ? AND league_seasons.venue_id = ?",
-        (reschedule_id, user["venue_id"]),
-    ).fetchone()
-    if reschedule is None:
-        raise HTTPException(404, "Reschedule request not found")
-    if reschedule["status"] != "pending":
-        raise HTTPException(409, f"Reschedule request is already {reschedule['status']}")
-    opponent_id = (
-        reschedule["player_b_id"] if reschedule["requester_id"] == reschedule["player_a_id"] else reschedule["player_a_id"]
-    )
-    if user["id"] != opponent_id:
-        raise HTTPException(403, "Only the other player can respond to this request")
-
-    now = iso(now_utc())
-    if body.accept:
-        proposed = json.loads(reschedule["proposed_slots_json"])
-        candidate = body.accepted_slot.model_dump() if body.accepted_slot else None
-        if candidate not in proposed:
-            raise HTTPException(400, "accepted_slot must be one of the proposed slots")
-        conn.execute(
-            "UPDATE league_reschedules SET status = 'accepted', accepted_slot = ?, responded_at = ? WHERE id = ?",
-            (json.dumps(candidate), now, reschedule_id),
-        )
-        conn.execute(
-            "UPDATE league_fixtures SET scheduled_at = ?, court = ? WHERE id = ?",
-            (candidate["starts_at"], candidate["court"], reschedule["fixture_id"]),
-        )
-    else:
-        conn.execute(
-            "UPDATE league_reschedules SET status = 'declined', responded_at = ? WHERE id = ?",
-            (now, reschedule_id),
-        )
-
-    row = conn.execute("SELECT * FROM league_reschedules WHERE id = ?", (reschedule_id,)).fetchone()
-    return row_to_reschedule_out(row)
-
-
-@app.post("/league/seasons/{season_id}/finish", response_model=LeagueSeasonOut)
-def finish_league_season(season_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_admin(user)
-    require_feature_enabled(conn, user["venue_id"], "league")
-    season = conn.execute(
-        "SELECT * FROM league_seasons WHERE id = ? AND venue_id = ?", (season_id, user["venue_id"])
-    ).fetchone()
-    if season is None:
-        raise HTTPException(404, "Season not found")
-    if season["status"] != "active":
-        raise HTTPException(409, f"Season is already {season['status']}")
-
-    scheduled_fixtures = conn.execute(
-        "SELECT league_fixtures.* FROM league_fixtures "
-        "JOIN league_groups ON league_groups.id = league_fixtures.group_id "
-        "WHERE league_groups.season_id = ? AND league_fixtures.status = 'scheduled'",
-        (season_id,),
-    ).fetchall()
-    for fixture in scheduled_fixtures:
-        resolve_fixture_if_overdue(conn, fixture, force=True)
-
-    conn.execute("UPDATE league_seasons SET status = 'finished' WHERE id = ?", (season_id,))
-    row = conn.execute("SELECT * FROM league_seasons WHERE id = ?", (season_id,)).fetchone()
-    return row_to_season_out(row)
-
-
-# ---- matchmaking ----
-
-@app.post("/availability", response_model=AvailabilityOut)
-def set_availability(body: AvailabilityRequest, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "matchmaking")
-    require_sport_enabled(conn, user["venue_id"], body.sport)
-    created = now_utc()
-    expires = created + timedelta(hours=AVAILABILITY_WINDOW_HOURS)
-    conn.execute(
-        "INSERT OR REPLACE INTO availability (user_id, sport, created_at, expires_at) VALUES (?, ?, ?, ?)",
-        (user["id"], body.sport, iso(created), iso(expires)),
-    )
-    return AvailabilityOut(sport=body.sport, expires_at=iso(expires))
-
-
-@app.delete("/availability/{sport}")
-def turn_off_availability(sport: SportLiteral, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "matchmaking")
-    clear_availability(conn, user["id"], sport)
-    return {"ok": True}
-
-
-@app.get("/availability/me", response_model=list[AvailabilityOut])
-def my_availability(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "matchmaking")
-    rows = conn.execute(
-        "SELECT * FROM availability WHERE user_id = ? AND expires_at > ?",
-        (user["id"], iso(now_utc())),
-    ).fetchall()
-    return [AvailabilityOut(sport=r["sport"], expires_at=r["expires_at"]) for r in rows]
-
-
-@app.get("/matchmaking/{sport}/candidates", response_model=list[MatchmakingCandidateOut])
-def get_candidates(sport: SportLiteral, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "matchmaking")
-    if not get_active_availability(conn, user["id"], sport):
-        raise HTTPException(400, "Mark yourself as looking to play before browsing candidates")
-
-    my_rating = get_rating(conn, user["id"], sport)
-    rows = conn.execute(
-        "SELECT u.id, u.name, r.rating, r.matches_played "
-        "FROM availability a "
-        "JOIN users u ON u.id = a.user_id "
-        "JOIN ratings r ON r.user_id = u.id AND r.sport = a.sport "
-        "WHERE a.sport = ? AND a.expires_at > ? AND a.user_id != ? AND u.venue_id = ? "
-        "AND a.user_id NOT IN (SELECT swipee_id FROM swipes WHERE swiper_id = ? AND sport = ?)",
-        (sport, iso(now_utc()), user["id"], user["venue_id"], user["id"], sport),
-    ).fetchall()
-    candidates = [
-        MatchmakingCandidateOut(
-            user_id=r["id"],
-            name=r["name"],
-            rating=r["rating"],
-            matches_played=r["matches_played"],
-            rating_diff=abs(r["rating"] - my_rating),
-        )
-        for r in rows
-    ]
-    candidates.sort(key=lambda c: c.rating_diff)
-    return candidates
-
-
-@app.post("/matchmaking/{sport}/swipe", response_model=SwipeResponse)
-def swipe(
-    sport: SportLiteral,
-    body: SwipeRequest,
-    user: sqlite3.Row = Depends(current_user),
-    conn: sqlite3.Connection = Depends(db_dep),
-):
-    require_feature_enabled(conn, user["venue_id"], "matchmaking")
-    if body.target_user_id == user["id"]:
-        raise HTTPException(400, "Cannot swipe on yourself")
-    target_user = conn.execute(
-        "SELECT * FROM users WHERE id = ? AND venue_id = ?", (body.target_user_id, user["venue_id"])
-    ).fetchone()
-    if target_user is None:
-        raise HTTPException(404, "This player is no longer looking to play")
-    if not get_active_availability(conn, user["id"], sport):
-        raise HTTPException(400, "Mark yourself as looking to play before swiping")
-    if not get_active_availability(conn, body.target_user_id, sport):
-        raise HTTPException(404, "This player is no longer looking to play")
-
-    conn.execute(
-        "INSERT OR REPLACE INTO swipes (swiper_id, swipee_id, sport, direction, created_at) VALUES (?, ?, ?, ?, ?)",
-        (user["id"], body.target_user_id, sport, body.direction, iso(now_utc())),
-    )
-
-    if body.direction != "like":
-        return SwipeResponse(matched=False)
-
-    reverse = conn.execute(
-        "SELECT 1 FROM swipes WHERE swiper_id = ? AND swipee_id = ? AND sport = ? AND direction = 'like'",
-        (body.target_user_id, user["id"], sport),
-    ).fetchone()
-    if not reverse:
-        return SwipeResponse(matched=False)
-
-    clear_availability(conn, user["id"], sport)
-    clear_availability(conn, body.target_user_id, sport)
-
-    return SwipeResponse(
-        matched=True,
-        connection=ConnectionOut(
-            sport=sport,
-            user_id=target_user["id"],
-            name=target_user["name"],
-            email=target_user["email"],
-            phone=target_user["phone"],
-            rating=get_rating(conn, target_user["id"], sport),
-        ),
-    )
-
-
-@app.get("/matchmaking/connections", response_model=list[ConnectionOut])
-def my_connections(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    require_feature_enabled(conn, user["venue_id"], "matchmaking")
-    rows = conn.execute(
-        "SELECT s1.sport, u.id, u.name, u.email, u.phone "
-        "FROM swipes s1 "
-        "JOIN swipes s2 ON s2.swiper_id = s1.swipee_id AND s2.swipee_id = s1.swiper_id AND s2.sport = s1.sport "
-        "JOIN users u ON u.id = s1.swipee_id "
-        "WHERE s1.swiper_id = ? AND s1.direction = 'like' AND s2.direction = 'like' "
-        "ORDER BY s1.created_at DESC",
-        (user["id"],),
-    ).fetchall()
-    return [
-        ConnectionOut(
-            sport=r["sport"], user_id=r["id"], name=r["name"], email=r["email"], phone=r["phone"],
-            rating=get_rating(conn, r["id"], r["sport"]),
-        )
-        for r in rows
-    ]
-
-
-# ---- admin ----
-
-@app.post("/admin/run-auto-confirm")
-def run_auto_confirm(conn: sqlite3.Connection = Depends(db_dep)):
-    count = sweep_expired(conn)
-    return {"resolved": count}
-
-
-# ---- frontend static files (mounted last so API routes above take priority) ----
-
-FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend")
-
-if os.path.isdir(FRONTEND_DIR):
-
-    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-    def frontend_index():
-        """Serves index.html with a cache-busting ?v= on styles.css/app.js derived from their
-        mtimes, so browsers can't serve a stale copy after an edit without a manual hard refresh."""
-        html_path = os.path.join(FRONTEND_DIR, "index.html")
-        html = open(html_path, encoding="utf-8").read()
-        version = int(max(
-            os.path.getmtime(os.path.join(FRONTEND_DIR, "styles.css")),
-            os.path.getmtime(os.path.join(FRONTEND_DIR, "app.js")),
-        ))
-        html = html.replace('href="styles.css"', f'href="styles.css?v={version}"')
-        html = html.replace('src="app.js"', f'src="app.js?v={version}"')
-        return HTMLResponse(html)
-
-    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

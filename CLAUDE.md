@@ -7,9 +7,11 @@ development changes well enough to explain the project in a technical interview.
 
 ## What this is
 
-Rally: a multi-venue racket-sports ladder app (squash, badminton, table tennis). FastAPI backend
-(`app.py`) with a Next.js/React frontend (`web/`). SQLite storage uses stdlib `sqlite3` — no ORM.
-The previous vanilla-JS frontend (`frontend/`) remains available from FastAPI for comparison.
+Rally: a club league app for racket sports (squash, badminton, table tennis), built first for
+SC FIDOR's squash league and multi-venue so other clubs can be added. Players sign up for each
+round, the app draws them an opponent, they arrange the match themselves and log the result.
+FastAPI backend (`app.py`) with a Next.js/React frontend (`web/`). SQLite storage uses stdlib
+`sqlite3` — no ORM.
 
 ## Commands
 
@@ -17,17 +19,21 @@ The previous vanilla-JS frontend (`frontend/`) remains available from FastAPI fo
 # setup (venv already exists at .venv/, Python 3.9)
 pip install -r requirements.txt
 
-# run the API (and previous frontend) at http://localhost:8000
+# run the API at http://localhost:8000
 uvicorn app:app --reload
 
 # in another terminal, run the Next.js frontend at http://localhost:3000
 cd web && npm install && npm run dev
 
-# reset the DB and populate it with 20 fake players / 100 matches in varied states
+# reset the DB and populate it with one club, 20 fake players and 5 league rounds in varied states/formats
 python seed.py
+
+# backend self-check (round flow + all three formats), and the frontend API-client test
+python test_league.py
+cd web && npm test
 ```
 
-There is no test suite, linter, or type-checker configured in this repo.
+There is no linter or type-checker configured in this repo.
 
 The DB file lives at `rally.db` (path overridable via `RALLY_DB_PATH` env var) and is gitignored.
 `init_db()` runs schema creation and migrations automatically on startup — there's no separate
@@ -44,7 +50,7 @@ deliberately stays single-file.
 
 ### Multi-venue model
 
-Everything is scoped to a venue: `users.venue_id`, `matches.venue_id`. Venues each enable a subset
+Everything is scoped to a venue: `users.venue_id`, `matches.venue_id`, `rounds.venue_id`. Venues each enable a subset
 of `SPORTS` (`enabled_sports`, JSON array); `require_sport_enabled()` gates any sport-specific
 endpoint. Users authenticate by email but the same email can register at multiple venues
 (`UNIQUE(email, venue_id)` on `users`) — login returns `choose_venue: true` with a venue list if an
@@ -59,21 +65,51 @@ the final shape. New schema changes should follow the same pattern: add the colu
 existing data requires more than a default value (e.g. a rebuild for a changed constraint, as
 `_migrate_email_uniqueness` does since SQLite can't ALTER a column's UNIQUE constraint in place).
 
-### Match lifecycle and rating engine
+### League rounds and the draw
 
-Match state machine (see the module docstring in `app.py` for the diagram):
-`pending → confirmed | auto_confirmed | voided`. A reporter logs a match (`POST /matches`); the
-opponent has `CONFIRM_WINDOW_HOURS` (24h) to `confirm` or `dispute` it. If neither happens, it
-auto-confirms. Only `confirmed`/`auto_confirmed` matches affect ratings; `voided` (disputed) ones
-don't.
+The league is a series of rounds per venue + sport (tables `rounds`, `round_signups`, `pairings`;
+state machines are drawn in the `app.py` module docstring):
+
+- **Round**: `signup → playing → finished` (a knockout round also steps through stages while `playing`). An admin opens a round (`POST /league/rounds`) with a
+  signup deadline and a play deadline. Players opt in per round (`round_signups`). Only one round
+  per sport can be in `signup` at a time, but it may overlap a round still being played.
+- **Format** (`rounds.format`, picked by the admin per round) decides how `draw_round()` turns
+  signups into pairings once signup closes. Players are first sorted by rating (ties shuffled):
+  - `draw` → `pair_players()`: each player gets the closest-rated player they haven't met in the
+    last `REMATCH_AVOID_ROUNDS` rounds. With an odd count the last player to sign up gets a bye.
+  - `groups` → `split_into_groups()`: rating-ordered groups of at most `rounds.group_size`, then a
+    pairing for every pair inside a group (round robin, `pairings.group_no`). Group tables are
+    derived from the pairings in `group_tables()`, not stored.
+  - `knockout` → `bracket_order()` + `create_knockout_stage()`: a bracket seeded by rating, padded
+    to a power of two with byes for the top seeds (`pairings.stage`/`slot`, a bye is a pairing with
+    no `player_b_id` and status `bye`). `advance_knockout()` builds the next stage once the current
+    one is settled (all played, or `rounds.stage_deadline` passed) and finishes the round after the
+    final. An unplayed match eliminates both players. Stage deadlines split the time left until
+    `play_deadline` evenly, so the admin still sets just two dates.
+  A new format should plug in the same way: produce pairings, reuse everything else.
+- **Pairing**: `open → reported → played`. Either drawn player reports the result
+  (`POST /matches` with `pairing_id`); the other confirms or disputes. A dispute reopens the
+  pairing. An `open` pairing in a `finished` round went unplayed — no penalty, no rating change.
+  Only the two paired players see each other's email/phone (`PairingOut.opponent_contact`).
+- **Standings** (`GET /league/standings`): players ranked by rating with their win/loss record.
+
+Deadlines are applied by `advance_rounds()`, which — like match auto-confirmation below — runs
+both lazily (league endpoints call it before reading) and from the background sweep.
+
+### Match confirmation and rating engine
+
+Every match belongs to a pairing. Match state machine: `pending → confirmed | auto_confirmed |
+voided`. After a result is reported the opponent has `CONFIRM_WINDOW_HOURS` (24h) to `confirm` or
+`dispute` it. If neither happens, it auto-confirms. Only `confirmed`/`auto_confirmed` matches
+affect ratings; `voided` (disputed) ones don't.
 
 Auto-confirmation happens two ways, and both must keep working:
 1. **Lazily**, via `resolve_if_expired()`, called whenever a match is read (`GET /matches`,
    `GET /matches/{id}`, confirm/dispute handlers) — so state is always correct even under sweep
    latency.
 2. **Proactively**, via the `auto_confirm_loop()` background `asyncio.Task` started on app startup,
-   which sweeps expired pending matches every `SWEEP_INTERVAL_SECONDS` (default 60s) so matches
-   resolve even if nobody hits the API.
+   which runs `sweep_expired()` every `SWEEP_INTERVAL_SECONDS` (default 60s) so matches resolve
+   and rounds advance even if nobody hits the API.
 
 All rating changes flow through `resolve_match()` → `apply_elo()` → `match_rating_delta()`. The
 rating formula is not plain Elo: it scales a fixed point pool (`MAX_MATCH_POINTS`) by match format
@@ -89,13 +125,43 @@ hashed with stdlib PBKDF2-HMAC-SHA256 (`hash_password`/`verify_password`), no th
 dependency. `auth_provider`/`provider_user_id` columns exist for future OAuth but aren't wired up
 to anything yet.
 
-### Matchmaking (swipe-to-match)
+### Joining a club and what the admin can do
 
-Independent of the match-logging/ladder flow. A user sets `availability` for a sport (expires after
-`AVAILABILITY_WINDOW_HOURS`), then browses `candidates` (other available users at the same venue,
-sorted by rating closeness) and `swipe`s like/pass. A mutual `like` (rows in both directions in
-`swipes`) creates a `connection` — at which point each side's contact info (email/phone) becomes
-visible to the other, and both users' availability is cleared.
+There is no public list of clubs. A player joins with the club's invite code
+(`venues.invite_code`, shown to the admin in Settings together with a link that fills it in;
+`POST /venue/invite-code` replaces it). `RALLY_VENUE_SIGNUP=closed` stops new clubs from being
+registered at all.
+
+The admin's tools exist to fix what real life breaks, and each is one endpoint:
+`POST /users/{id}/temporary-password` (the app has no "forgot password" e-mail; the player then
+changes it via `POST /users/me/password`), `DELETE /users/{id}` (sets `users.removed_at`: the row
+stays so match history keeps its names, but the player can't sign in and leaves the table),
+`PATCH /league/rounds/{id}` (move deadlines), `DELETE /league/rounds/{id}/signups/{user_id}` and
+`POST /matches/{id}/void` (undoes a confirmed result's rating change and reopens the pairing).
+
+Logging in is refused after `LOGIN_MAX_FAILURES` wrong passwords per e-mail within
+`LOGIN_WINDOW_MINUTES` (kept in memory, so it assumes one server process).
+
+### E-mail
+
+Mail is on (`MAIL_ON`) only when a transport, a sender and the app's address are all set:
+`RALLY_RESEND_API_KEY` (Resend's HTTPS API; Railway blocks SMTP ports below its Pro plan) or
+`RALLY_SMTP_HOST` (+ `RALLY_SMTP_PORT`, `RALLY_SMTP_USER`, `RALLY_SMTP_PASSWORD`), plus
+`RALLY_MAIL_FROM` and `RALLY_PUBLIC_URL`. `GET /meta` tells the sign-in page whether it is.
+
+With mail on:
+- a new account must open the link from a confirmation mail before it gets a session
+  (`users.email_verified_at`; register/login answer `verify_email: true` instead of a token,
+  `POST /auth/verify-email` signs in). With mail off accounts are confirmed at once.
+- "forgot password" works: `POST /auth/forgot-password` mails a link,
+  `POST /auth/reset-password` sets the new password and signs in. The admin's temporary
+  password stays as the way that needs no mail.
+- `mail_users()` tells players when a round opens, is drawn, a bracket moves on, or a result
+  waits for their confirmation.
+
+Links are one-time rows in `email_tokens` (only a hash is stored). Every text in `MAILS` exists
+in Czech and English; each user gets `users.lang`, which the frontend keeps equal to the
+language the user reads the app in (`PATCH /users/me`).
 
 ### Frontend
 
@@ -106,5 +172,6 @@ backend address (`RALLY_API_URL`, default `http://127.0.0.1:8000`). The browser 
 existing bearer token in `localStorage`; FastAPI still owns authorization and business rules.
 
 i18n (English/Czech) is in `web/lib/i18n.js`; add new user-facing strings to both locales.
-The old static frontend still lives in `frontend/` and is served at port 8000 by the final
-static mount in `app.py`. The Next.js frontend at port 3000 is the primary UI.
+
+Fonts come from `next/font/google` in `layout.jsx`: they are downloaded at build time and served
+from the app itself, so the build needs network access and visitors never contact Google.
