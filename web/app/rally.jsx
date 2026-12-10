@@ -90,6 +90,19 @@ function formValues(event) {
   return Object.fromEntries(new FormData(event.currentTarget));
 }
 
+// Language and light or dark, always in the top bar: the same two switches for a visitor and
+// for a signed-in player, each showing which choice is on.
+function Prefs({ T, lang, theme, changeLang, changeTheme }) {
+  return <div className="prefs">
+    <div className="seg" role="group" aria-label={T('pref_lang')}>
+      {['cs', 'en'].map((value) => <button key={value} type="button" className={lang === value ? 'on' : ''} aria-pressed={lang === value} onClick={() => changeLang(value)}>{value.toUpperCase()}</button>)}
+    </div>
+    <div className="seg" role="group" aria-label={T('pref_theme')}>
+      {[['light', 'sun'], ['dark', 'moon']].map(([value, icon]) => <button key={value} type="button" className={theme === value ? 'on' : ''} aria-pressed={theme === value} aria-label={T(`pref_${value}`)} title={T(`pref_${value}`)} onClick={() => changeTheme(value)}><Ic name={icon} size={16} /></button>)}
+    </div>
+  </div>;
+}
+
 // ---------------------------------------------------------------- match maths (display only)
 
 const counts = (m) => m.status === 'confirmed' || m.status === 'auto_confirmed';
@@ -228,6 +241,7 @@ export default function Rally() {
             {name === 'league' && todo > 0 && <i className="tab-dot" aria-label={plural(T, lang, 'to_confirm', todo)} />}
           </Link>)}
       </nav>}
+      <Prefs T={T} lang={lang} theme={theme} changeLang={changeLang} changeTheme={changeTheme} />
       {session && <div className="menu">
         <button type="button" className="menu-btn" aria-expanded={menu} aria-label={session.me.name} onClick={() => setMenu((open) => !open)}>
           <span className="av" aria-hidden="true">{initials(session.me.name)}</span>
@@ -235,13 +249,6 @@ export default function Rally() {
         {menu && <><div className="menu-scrim" onClick={() => setMenu(false)} />
           <div className="menu-pop">
             <p className="menu-name">{session.me.name}</p><p className="menu-mail">{session.me.email}</p>
-            <div className="menu-row"><span>{T('pref_lang')}</span><div className="seg" role="group" aria-label={T('pref_lang')}>
-              {['cs', 'en'].map((value) => <button key={value} type="button" className={lang === value ? 'on' : ''} onClick={() => changeLang(value)}>{value.toUpperCase()}</button>)}
-            </div></div>
-            <div className="menu-row"><span>{T('pref_theme')}</span><div className="seg" role="group" aria-label={T('pref_theme')}>
-              <button type="button" className={theme === 'light' ? 'on' : ''} onClick={() => changeTheme('light')} aria-label={T('pref_light')}><Ic name="sun" size={16} /></button>
-              <button type="button" className={theme === 'dark' ? 'on' : ''} onClick={() => changeTheme('dark')} aria-label={T('pref_dark')}><Ic name="moon" size={16} /></button>
-            </div></div>
             <button type="button" className="menu-item" onClick={() => { setMenu(false); setAccount(true); }}><Ic name="user" size={18} />{T('btn_account')}</button>
             <button type="button" className="menu-item" onClick={() => { setMenu(false); setNewPassword(true); }}><Ic name="key" size={18} />{T('btn_change_password')}</button>
             <button type="button" className="menu-item" onClick={logout}><Ic name="logout" size={18} />{T('btn_logout')}</button>
@@ -249,7 +256,7 @@ export default function Rally() {
       </div>}
     </div></header>
     <main id="app">
-      {!ready ? null : privacy ? <Privacy meta={meta} session={session} T={T} lang={lang} /> : !session ? <Auth club={pathname === '/auth/club'} route={pathname} meta={meta} request={request} login={login} T={T} lang={lang} theme={theme} changeLang={changeLang} changeTheme={changeTheme} /> :
+      {!ready ? null : privacy ? <Privacy meta={meta} session={session} T={T} lang={lang} /> : !session ? <Auth club={pathname === '/auth/club'} route={pathname} meta={meta} request={request} login={login} T={T} lang={lang} /> :
         view === 'league' ? <League key={reload} session={session} request={request} refreshMe={refreshMe} T={T} lang={lang} fail={fail} notify={notify} report={setReporting} setTodo={setTodo} /> :
         view === 'standings' ? <Standings session={session} request={request} T={T} lang={lang} fail={fail} /> :
         view === 'history' ? <History session={session} request={request} T={T} lang={lang} fail={fail} notify={notify} /> :
@@ -264,7 +271,7 @@ export default function Rally() {
 
 // ---------------------------------------------------------------- auth
 
-function Auth({ club, route, meta, request, login, T, lang, theme, changeLang, changeTheme }) {
+function Auth({ club, route, meta, request, login, T, lang }) {
   const [tab, setTab] = useState('login');
   // The address a confirmation link was just mailed to; while set, the page says so.
   const [sentTo, setSentTo] = useState(null);
@@ -415,8 +422,6 @@ function Auth({ club, route, meta, request, login, T, lang, theme, changeLang, c
         {(club || meta.venue_signup) && <p>{T(club ? 'auth_ask_player' : 'auth_ask_club')} <Link className="link" href={club ? '/auth/players' : '/auth/club'}>{T(club ? 'auth_go_player' : 'auth_go_club')}</Link></p>}
       </div></>}
       <p className="auth-foot">
-        <button type="button" onClick={() => changeLang(lang === 'cs' ? 'en' : 'cs')}>{lang === 'cs' ? 'English' : 'Česky'}</button>
-        <button type="button" onClick={() => changeTheme(theme === 'dark' ? 'light' : 'dark')}>{T(theme === 'dark' ? 'pref_light' : 'pref_dark')}</button>
         <Link href="/privacy">{T('privacy_title')}</Link>
       </p>
   </div></div><AuthArt T={T} lang={lang} /></section>;

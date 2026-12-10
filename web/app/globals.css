@@ -109,7 +109,10 @@ summary::-webkit-details-marker { display: none; }
 .wordmark { display: inline-flex; align-items: baseline; gap: 0.07em; font-size: 2.1rem; text-decoration: none; }
 .wordmark:hover .ball { animation: bounce 0.6s cubic-bezier(0.3, 0, 0.3, 1); }
 .club { padding-left: 14px; border-left: 1px solid var(--line); font-size: 0.9rem; font-weight: 650; line-height: 1.2; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.menu { position: relative; margin-left: 10px; }
+.menu { position: relative; }
+/* language and light/dark: at the right end of the bar, after the tabs when there are any */
+.prefs { display: flex; gap: 8px; margin-left: auto; }
+.tabs + .prefs { margin-left: 14px; }
 .tabs { display: flex; gap: 28px; align-self: stretch; margin-left: auto; }
 .tabs a { position: relative; display: flex; align-items: center; gap: 6px; font-weight: 650; color: var(--ink-2); text-decoration: none; white-space: nowrap; }
 .tabs a:hover { color: var(--ink); }
@@ -126,7 +129,6 @@ summary::-webkit-details-marker { display: none; }
 .menu-pop { position: absolute; right: 0; top: calc(100% + 10px); z-index: 60; width: 264px; display: grid; gap: 12px; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-l); box-shadow: 0 18px 40px -18px rgba(0, 0, 0, 0.35); animation: pop 0.16s ease-out; transform-origin: top right; }
 .menu-name { font-weight: 700; }
 .menu-mail { margin-top: -10px; font-size: 0.88rem; color: var(--ink-2); overflow-wrap: anywhere; }
-.menu-row { display: flex; align-items: center; justify-content: space-between; font-size: 0.92rem; }
 .menu-item { display: flex; align-items: center; gap: 10px; padding: 12px 0 0; border: 0; border-top: 1px solid var(--line); background: none; font-weight: 650; text-align: left; }
 
 /* -------------------- buttons, small marks -------------------- */
@@ -581,6 +583,8 @@ input[type="checkbox"] { flex: none; width: 20px; height: 20px; padding: 0; -web
 
 @media (max-width: 1040px) {
   .page, .top-in { max-width: 808px; }
+  .tabs { gap: 20px; }
+  .prefs .seg button { min-width: 32px; padding: 0 8px; }
   /* the rail's blocks join the main column; the open-round card goes first */
   .cols { display: flex; flex-direction: column; align-items: stretch; }
   .rail { display: contents; }
@@ -601,9 +605,14 @@ input[type="checkbox"] { flex: none; width: 20px; height: 20px; padding: 0; -web
 @media (max-width: 720px) {
   .desk-only { display: none !important; }
   .touch-only { display: inline-flex !important; }
-  .top-in { height: 52px; padding: 0 16px; }
+  .top-in { height: 52px; padding: 0 16px; gap: 10px; }
+  /* tighter, and the club's name may take two lines beside the switches */
+  .club { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; padding-left: 10px; font-size: 0.8rem; line-height: 1.15; white-space: normal; }
+  .prefs { gap: 6px; }
+  .prefs .seg button { padding: 0 6px; }
   .wordmark { font-size: 1.9rem; }
-  .menu { margin-left: auto; }
+  /* the tabs leave the bar (below), so the switches take the free space themselves */
+  .tabs + .prefs { margin-left: auto; }
   /* Navigation moves to a bar at the bottom edge, set in the scoreboard cut: four words, no icons. */
   .tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; justify-content: space-between; gap: 0; margin: 0; padding: 0 16px env(safe-area-inset-bottom); background: var(--bg); border-top: 1px solid var(--line); }
   .tabs a { justify-content: center; align-items: center; gap: 4px; height: 56px; margin: 0 -10px; padding: 0 10px; font: 700 1.5rem/1 var(--disp); letter-spacing: 0.02em; text-transform: uppercase; }
@@ -692,4 +701,9 @@ input[type="checkbox"] { flex: none; width: 20px; height: 20px; padding: 0; -web
 
   .scrim { place-items: end center; padding: 0; }
   .sheet { max-width: none; padding: 22px 18px calc(22px + env(safe-area-inset-bottom)); border-radius: var(--r-l) var(--r-l) 0 0; }
+}
+
+/* the narrowest phones: no room left for the club's name beside the switches */
+@media (max-width: 349px) {
+  .club { display: none; }
 }
