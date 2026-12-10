@@ -120,9 +120,10 @@ barely moves ratings. Read the formula comments above `MAX_MATCH_POINTS` before 
 ### Auth
 
 Session tokens (`secrets.token_urlsafe(32)`), not JWTs — stored server-side in the `sessions`
-table with a 30-day TTL (`SESSION_TTL_DAYS`), sent as `Authorization: Bearer <token>`. Passwords
+table with a 30-day TTL (`SESSION_TTL_DAYS`), sent as `Authorization: Bearer <token>`. The table
+holds only `token_hash()` of a token, like `email_tokens`. Passwords
 hashed with stdlib PBKDF2-HMAC-SHA256 (`hash_password`/`verify_password`), no third-party auth
-dependency. `auth_provider`/`provider_user_id` columns exist for future OAuth but aren't wired up
+dependency; `login()` re-hashes a password stored with fewer rounds than `PBKDF2_ITERATIONS`. `auth_provider`/`provider_user_id` columns exist for future OAuth but aren't wired up
 to anything yet.
 
 ### Joining a club and what the admin can do
@@ -138,8 +139,30 @@ changes it via `POST /users/me/password`), `DELETE /users/{id}` (erases the play
 `PATCH /league/rounds/{id}` (move deadlines), `DELETE /league/rounds/{id}/signups/{user_id}` and
 `POST /matches/{id}/void` (undoes a confirmed result's rating change and reopens the pairing).
 
-Logging in is refused after `LOGIN_MAX_FAILURES` wrong passwords per e-mail within
-`LOGIN_WINDOW_MINUTES` (kept in memory, so it assumes one server process).
+### Security
+
+There is no CORS setup on purpose: the browser only ever talks to the Next.js address, which
+proxies `/api/*`, and the session is a bearer token in a header rather than a cookie, so another
+site can neither read answers nor make a signed-in request (no CSRF). Keep it that way: don't
+move the token into a cookie without adding CSRF protection, and don't give the API a public
+address of its own when deploying.
+
+- Logging in is refused after `LOGIN_MAX_FAILURES` wrong passwords per e-mail within
+  `LOGIN_WINDOW_MINUTES`, and an unknown e-mail takes as long to refuse as a wrong password.
+- `auth_limit` (a dependency of login, both registrations and the e-mail-link endpoints) allows
+  one client address `AUTH_MAX_PER_ADDRESS` calls per `AUTH_WINDOW_MINUTES`. Behind a proxy set
+  `RALLY_PROXY_HOPS` (1 on Railway), otherwise all visitors count as one address. Both limits
+  live in memory, so they assume one server process.
+- The `Hardening` middleware refuses request bodies over `MAX_BODY_BYTES` and marks every
+  answer `no-store` and `nosniff`.
+- `web/next.config.mjs` sends the browser-side headers: a Content-Security-Policy (production
+  builds only; a new outside host the page talks to must be added to it), no framing, no
+  referrer, HSTS.
+- Every endpoint that takes an id must look it up together with the user's `venue_id`.
+
+Flood protection beyond this (many addresses, plain traffic) belongs to the host or a CDN in
+front, not to the app. There is no second factor: a password is reset through the mailbox, so
+the mailbox is what really guards an account, and the app holds no payments.
 
 ### E-mail
 

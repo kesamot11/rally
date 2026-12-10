@@ -58,7 +58,7 @@ from email.message import EmailMessage
 from itertools import combinations
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, EmailStr, Field
 
 DB_PATH = os.environ.get("RALLY_DB_PATH", os.path.join(os.path.dirname(__file__), "rally.db"))
@@ -110,8 +110,22 @@ PROCESSORS = os.environ.get("RALLY_PROCESSORS")            # e.g. "Railway (host
 # Logging in to one e-mail is refused after this many wrong passwords within the window.
 LOGIN_MAX_FAILURES = 8
 LOGIN_WINDOW_MINUTES = 15
+# One client address gets this many calls to the sign-in endpoints (login, both registrations,
+# the e-mail links) within the window. Each of them hashes a password or sends a mail, so
+# without a cap they are the cheap way to keep the server busy or to mail strangers.
+AUTH_MAX_PER_ADDRESS = 30
+AUTH_WINDOW_MINUTES = 5
+# How many proxies in front of this server add the caller to X-Forwarded-For; the client's
+# address is then read from that header. 0 = nobody: use the address of the connection itself.
+# Behind Railway's edge (the Next.js rewrite passes the header on untouched) this is 1.
+# Left at 0 behind a proxy, every visitor shares one address and so one allowance.
+PROXY_HOPS = int(os.environ.get("RALLY_PROXY_HOPS", "0"))
+# A request body larger than this is refused; the biggest real one is a few hundred bytes.
+MAX_BODY_BYTES = 64 * 1024
 
-PBKDF2_ITERATIONS = 300_000
+PBKDF2_ITERATIONS = 600_000   # OWASP's figure for PBKDF2-HMAC-SHA256; login() re-hashes older ones
+# A name goes into e-mail subjects, so it may not contain line breaks or other control characters.
+NO_CONTROL_CHARS = r"^[^\x00-\x1f\x7f]*$"
 
 # The draw avoids pairing two players who already met in this many previous rounds.
 REMATCH_AVOID_ROUNDS = 3
@@ -164,6 +178,17 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(digest.hex(), hex_digest)
 
 
+# What login() checks the password against when no account has the e-mail, so that an unknown
+# address takes as long to refuse as a wrong password and the timing gives nothing away.
+_NO_ACCOUNT_HASH = hash_password(secrets.token_hex(16))
+
+
+def token_hash(token: str) -> str:
+    """Session tokens and e-mail links are stored only as this, so a copy of the database
+    (a backup, a leak) holds nothing anybody could sign in with."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 # --------------------------------------------------------------------------
 # database
 # --------------------------------------------------------------------------
@@ -202,7 +227,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id),
-    token TEXT NOT NULL UNIQUE,
+    token TEXT NOT NULL UNIQUE,       -- token_hash() of the token the browser holds
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -403,6 +428,9 @@ def init_db() -> None:
         if _ensure_column(conn, "users", "email_verified_at", "TEXT"):
             # Accounts from before confirmation existed are not asked to confirm.
             conn.execute("UPDATE users SET email_verified_at = created_at")
+        # Sessions from before tokens were stored hashed (a raw token is 43 characters long).
+        for row in conn.execute("SELECT id, token FROM sessions WHERE length(token) != 64").fetchall():
+            conn.execute("UPDATE sessions SET token = ? WHERE id = ?", (token_hash(row["token"]), row["id"]))
         _ensure_column(conn, "venues", "invite_code", "TEXT")
         for row in conn.execute("SELECT id FROM venues WHERE invite_code IS NULL").fetchall():
             conn.execute("UPDATE venues SET invite_code = ? WHERE id = ?", (new_invite_code(conn), row["id"]))
@@ -557,7 +585,7 @@ def new_email_token(conn: sqlite3.Connection, user_id: int, kind: str, lifetime:
     token = secrets.token_urlsafe(32)
     conn.execute(
         "INSERT INTO email_tokens (token_hash, user_id, kind, expires_at) VALUES (?, ?, ?, ?)",
-        (hashlib.sha256(token.encode()).hexdigest(), user_id, kind, iso(now_utc() + lifetime)),
+        (token_hash(token), user_id, kind, iso(now_utc() + lifetime)),
     )
     return token
 
@@ -569,7 +597,7 @@ def use_email_token(conn: sqlite3.Connection, token: str, kind: str) -> sqlite3.
         "SELECT users.*, email_tokens.expires_at AS link_expires_at FROM email_tokens "
         "JOIN users ON users.id = email_tokens.user_id "
         "WHERE token_hash = ? AND kind = ? AND users.removed_at IS NULL",
-        (hashlib.sha256(token.encode()).hexdigest(), kind),
+        (token_hash(token), kind),
     ).fetchone()
     if row is None or parse_iso(row["link_expires_at"]) <= now_utc():
         raise HTTPException(400, "This link is no longer valid")
@@ -1081,7 +1109,7 @@ def create_session(conn: sqlite3.Connection, user_id: int) -> tuple[str, str]:
     expires = created + timedelta(days=SESSION_TTL_DAYS)
     conn.execute(
         "INSERT INTO sessions (user_id, token, created_at, expires_at) VALUES (?, ?, ?, ?)",
-        (user_id, token, iso(created), iso(expires)),
+        (user_id, token_hash(token), iso(created), iso(expires)),
     )
     return token, iso(expires)
 
@@ -1100,7 +1128,7 @@ def current_user(
         "SELECT sessions.*, users.id as uid, users.name, users.email "
         "FROM sessions JOIN users ON users.id = sessions.user_id "
         "WHERE token = ? AND users.removed_at IS NULL",
-        (bearer_token(authorization),),
+        (token_hash(bearer_token(authorization)),),
     ).fetchone()
     if row is None:
         raise HTTPException(401, "Invalid token")
@@ -1129,9 +1157,37 @@ def other_member(conn: sqlite3.Connection, admin: sqlite3.Row, user_id: int) -> 
 
 # e-mail -> times of its recent wrong passwords
 # ponytail: kept in memory (one process, forgotten on restart) and counted per e-mail, so
-# somebody can lock a player out for a quarter of an hour by guessing. Count per client
-# address as well once the app sits behind a proxy that passes it on.
+# somebody can lock a player out for a quarter of an hour by guessing.
 _login_failures: dict = {}
+# client address -> times of its recent calls to the sign-in endpoints (see auth_limit)
+_auth_calls: dict = {}
+
+
+def client_address(request: Request) -> str:
+    """Who is calling. Behind proxies the connection comes from the proxy, so the address is
+    taken from X-Forwarded-For, counted from the end: only the entries our own proxies added
+    can be trusted, anything before them is whatever the caller typed."""
+    forwarded = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+    if PROXY_HOPS and len(forwarded) >= PROXY_HOPS:
+        return forwarded[-PROXY_HOPS]
+    return request.client.host if request.client else "unknown"
+
+
+def auth_limit(request: Request) -> None:
+    """A dependency of the sign-in endpoints: refuses an address that calls them too often."""
+    # ponytail: in memory like _login_failures, so one process only. Put a rate limit in the
+    # reverse proxy or CDN in front (which also stops plain floods) if this isn't enough.
+    address = client_address(request)
+    since = now_utc() - timedelta(minutes=AUTH_WINDOW_MINUTES)
+    calls = [at for at in _auth_calls.get(address, []) if at > since]
+    if len(calls) >= AUTH_MAX_PER_ADDRESS:
+        raise HTTPException(429, "Too many attempts, try again in a few minutes")
+    if len(_auth_calls) > 10_000:
+        _auth_calls.clear()
+    _auth_calls[address] = calls + [now_utc()]
+
+
+limited = [Depends(auth_limit)]
 # e-mail -> when a reset link was last mailed to it, so the form can't be used to flood an inbox
 _reset_mails: dict = {}
 
@@ -1144,8 +1200,8 @@ Lang = Literal["cs", "en"]
 
 
 class VenueRegisterRequest(BaseModel):
-    venue_name: str = Field(min_length=1, max_length=100)
-    name: str = Field(min_length=1, max_length=100)
+    venue_name: str = Field(min_length=1, max_length=100, pattern=NO_CONTROL_CHARS)
+    name: str = Field(min_length=1, max_length=100, pattern=NO_CONTROL_CHARS)
     email: EmailStr
     password: str = Field(min_length=8, max_length=200)
     phone: Optional[str] = Field(default=None, max_length=30)
@@ -1157,7 +1213,7 @@ class VenueRegisterRequest(BaseModel):
 
 class RegisterRequest(BaseModel):
     invite_code: str = Field(min_length=1, max_length=20)   # the club's code, from its admin
-    name: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=100, pattern=NO_CONTROL_CHARS)
     email: EmailStr
     password: str = Field(min_length=8, max_length=200)
     phone: Optional[str] = Field(default=None, max_length=30)
@@ -1179,7 +1235,7 @@ class PasswordResetRequest(TokenRequest):
 class ProfileUpdateRequest(BaseModel):
     """Only the fields that are sent change."""
     lang: Optional[Lang] = None
-    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100, pattern=NO_CONTROL_CHARS)
     phone: Optional[str] = Field(default=None, max_length=30)   # "" removes the number
     notify: Optional[bool] = None
 
@@ -1384,6 +1440,40 @@ class RoundOut(BaseModel):
 
 app = FastAPI(title="Rally", description="Racket-sports club league backend")
 
+
+class Hardening:
+    """Two things every request gets. Its body stops being read once it passes MAX_BODY_BYTES,
+    so nobody can make the server hold megabytes in memory (counted as it arrives: a
+    Content-Length can lie and a chunked body has none). And every answer says that it must
+    not be cached, since most of them hold somebody's data, nor guessed to be another type."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        seen = 0
+
+        async def counted():
+            nonlocal seen
+            message = await receive()
+            seen += len(message.get("body", b""))
+            if seen > MAX_BODY_BYTES:
+                raise HTTPException(413, "Request body too large")
+            return message
+
+        async def marked(message):
+            if message["type"] == "http.response.start":
+                message["headers"] = [*message.get("headers", []),
+                                      (b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff")]
+            await send(message)
+
+        await self.inner(scope, counted, marked)
+
+
+app.add_middleware(Hardening)
+
 _sweep_task: Optional[asyncio.Task] = None
 
 
@@ -1467,7 +1557,7 @@ def meta():
 
 # ---- venues ----
 
-@app.post("/venues/register", response_model=LoginResponse, status_code=201)
+@app.post("/venues/register", response_model=LoginResponse, status_code=201, dependencies=limited)
 def register_venue(body: VenueRegisterRequest, conn: sqlite3.Connection = Depends(db_dep)):
     if not VENUE_SIGNUP_OPEN:
         raise HTTPException(403, "Registering new clubs is switched off")
@@ -1528,7 +1618,7 @@ def renew_invite_code(user: sqlite3.Row = Depends(current_user), conn: sqlite3.C
 
 # ---- auth ----
 
-@app.post("/auth/register", response_model=LoginResponse, status_code=201)
+@app.post("/auth/register", response_model=LoginResponse, status_code=201, dependencies=limited)
 def register(body: RegisterRequest, conn: sqlite3.Connection = Depends(db_dep)):
     """Joins a club. There is no public list of clubs: the invite code both finds the club and
     proves the admin let this person in."""
@@ -1551,7 +1641,7 @@ def register(body: RegisterRequest, conn: sqlite3.Connection = Depends(db_dep)):
     return start_account(conn, cur.lastrowid)
 
 
-@app.post("/auth/login", response_model=LoginResponse)
+@app.post("/auth/login", response_model=LoginResponse, dependencies=limited)
 def login(body: LoginRequest, conn: sqlite3.Connection = Depends(db_dep)):
     key = body.email.lower()
     since = now_utc() - timedelta(minutes=LOGIN_WINDOW_MINUTES)
@@ -1560,6 +1650,8 @@ def login(body: LoginRequest, conn: sqlite3.Connection = Depends(db_dep)):
         raise HTTPException(429, "Too many wrong passwords, try again in a few minutes")
     rows = conn.execute("SELECT * FROM users WHERE email = ? AND removed_at IS NULL", (body.email,)).fetchall()
     matches = [r for r in rows if r["password_hash"] and verify_password(body.password, r["password_hash"])]
+    if not rows:
+        verify_password(body.password, _NO_ACCOUNT_HASH)
     if not matches:
         if len(_login_failures) > 10_000:   # somebody is spraying addresses; don't let the dict grow
             _login_failures.clear()
@@ -1590,11 +1682,14 @@ def login(body: LoginRequest, conn: sqlite3.Connection = Depends(db_dep)):
         # Mail was switched off since they registered: nothing left to confirm with, so they
         # count as confirmed (and purge_unconfirmed() must not take a playing account).
         conn.execute("UPDATE users SET email_verified_at = ? WHERE id = ?", (iso(now_utc()), row["id"]))
+    if not row["password_hash"].startswith(f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"):
+        # Hashed with fewer rounds than we use now; this is the one moment we hold the password.
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.password), row["id"]))
     token, expires_at = create_session(conn, row["id"])
     return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
 
 
-@app.post("/auth/verify-email", response_model=LoginResponse)
+@app.post("/auth/verify-email", response_model=LoginResponse, dependencies=limited)
 def verify_email(body: TokenRequest, conn: sqlite3.Connection = Depends(db_dep)):
     """Opened from the confirmation e-mail: confirms the address and signs the user in."""
     user = use_email_token(conn, body.token, "verify")
@@ -1604,7 +1699,7 @@ def verify_email(body: TokenRequest, conn: sqlite3.Connection = Depends(db_dep))
     return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
 
 
-@app.post("/auth/forgot-password", status_code=204)
+@app.post("/auth/forgot-password", status_code=204, dependencies=limited)
 def forgot_password(body: EmailRequest, conn: sqlite3.Connection = Depends(db_dep)):
     """Mails a reset link to every account with this address (one per club). Always answers
     the same, so nobody can use it to find out who is registered."""
@@ -1622,7 +1717,7 @@ def forgot_password(body: EmailRequest, conn: sqlite3.Connection = Depends(db_de
         send_link(conn, user, "reset")
 
 
-@app.post("/auth/reset-password", response_model=LoginResponse)
+@app.post("/auth/reset-password", response_model=LoginResponse, dependencies=limited)
 def reset_password(body: PasswordResetRequest, conn: sqlite3.Connection = Depends(db_dep)):
     """Opened from the reset e-mail: sets the new password, signs every device out and this
     one in. Getting the mail also proves the address, so it counts as confirmed."""
@@ -1640,7 +1735,7 @@ def reset_password(body: PasswordResetRequest, conn: sqlite3.Connection = Depend
 
 @app.post("/auth/logout", status_code=204)
 def logout(authorization: Optional[str] = Header(default=None), conn: sqlite3.Connection = Depends(db_dep)):
-    conn.execute("DELETE FROM sessions WHERE token = ?", (bearer_token(authorization),))
+    conn.execute("DELETE FROM sessions WHERE token = ?", (token_hash(bearer_token(authorization)),))
 
 
 # ---- users ----
@@ -1724,7 +1819,9 @@ def change_password(
         raise HTTPException(403, "The current password is wrong")
     conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.new_password), user["id"]))
     # Whoever else was signed in with the old password is signed out; this device stays in.
-    conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (user["id"], bearer_token(authorization)))
+    conn.execute(
+        "DELETE FROM sessions WHERE user_id = ? AND token != ?", (user["id"], token_hash(bearer_token(authorization)))
+    )
 
 
 @app.get("/admin/players", response_model=list[AdminPlayerOut])
@@ -1874,7 +1971,8 @@ def get_match(match_id: int, user: sqlite3.Row = Depends(current_user), conn: sq
 
 
 def _load_pending_match_for_response(conn: sqlite3.Connection, match_id: int, user: sqlite3.Row) -> sqlite3.Row:
-    row = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
+    # Within the user's own club only: another club's match must look like no match at all.
+    row = conn.execute("SELECT * FROM matches WHERE id = ? AND venue_id = ?", (match_id, user["venue_id"])).fetchone()
     if row is None:
         raise HTTPException(404, "Match not found")
     row = resolve_if_expired(conn, row)

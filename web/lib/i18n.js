@@ -519,6 +519,7 @@ const ERROR_TRANSLATIONS_CS = {
   "Registering new clubs is switched off": "Registrace nových klubů je vypnutá",
   "Too many wrong passwords, try again in a few minutes": "Příliš mnoho špatných hesel, zkus to za pár minut",
   "The current password is wrong": "Současné heslo nesedí",
+  "Too many attempts, try again in a few minutes": "Příliš mnoho pokusů, zkus to za pár minut",
   "The club's admin can't delete their account in the app. Write to the address on the privacy page.": "Správce klubu si účet v aplikaci smazat nemůže. Napiš na adresu ze stránky o ochraně údajů.",
   "Player not found": "Hráč nenalezen",
   "You can't do this to your own account": "Na vlastním účtu to udělat nejde",

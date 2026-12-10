@@ -397,6 +397,73 @@ class RoundFlowTest(unittest.TestCase):
         self.assertIsNone(self.conn.execute("SELECT 1 FROM users WHERE id = ?", (unconfirmed,)).fetchone())
         self.assertTrue(self.conn.execute("SELECT 1 FROM users WHERE email = 'new@example.com'").fetchone())   # still has time
 
+    def test_what_protects_accounts_and_the_server(self):
+        self.conn.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                          (rally.hash_password("the-password"), self.users[1]["id"]))
+        login = lambda: rally.login(rally.LoginRequest(email="player1@example.com", password="the-password"), self.conn)
+
+        # The database never holds a token somebody could sign in with, only its hash.
+        token = login().token
+        stored = [r["token"] for r in self.conn.execute("SELECT token FROM sessions")]
+        self.assertEqual(stored, [rally.token_hash(token)])
+        self.assertEqual(rally.current_user(f"Bearer {token}", self.conn)["id"], self.users[1]["id"])
+        with self.assertRaises(HTTPException):          # the stored value itself is not a way in
+            rally.current_user(f"Bearer {stored[0]}", self.conn)
+        # A session from before hashing keeps working after the migration.
+        self.conn.execute("INSERT INTO sessions (user_id, token, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                          (self.users[2]["id"], "x" * 43, rally.iso(rally.now_utc()), rally.iso(rally.now_utc() + timedelta(days=1))))
+        self.conn.commit()
+        rally.init_db()
+        self.assertEqual(rally.current_user("Bearer " + "x" * 43, self.conn)["id"], self.users[2]["id"])
+        rally.logout(f"Bearer {token}", self.conn)
+        with self.assertRaises(HTTPException):
+            rally.current_user(f"Bearer {token}", self.conn)
+
+        # A password hashed with fewer rounds is re-hashed the next time its owner signs in.
+        old = "pbkdf2_sha256$1000$00$" + rally.hashlib.pbkdf2_hmac("sha256", b"the-password", b"\x00", 1000).hex()
+        self.conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (old, self.users[1]["id"]))
+        self.assertTrue(login().token)
+        new = self.conn.execute("SELECT password_hash FROM users WHERE id = ?", (self.users[1]["id"],)).fetchone()[0]
+        self.assertTrue(new.startswith(f"pbkdf2_sha256${rally.PBKDF2_ITERATIONS}$"))
+        self.assertTrue(login().token)
+
+        # One address gets a limited number of calls to the sign-in endpoints.
+        from types import SimpleNamespace
+        caller = lambda forwarded="": SimpleNamespace(headers={"x-forwarded-for": forwarded}, client=SimpleNamespace(host="10.0.0.9"))
+        rally._auth_calls.clear()
+        for _ in range(rally.AUTH_MAX_PER_ADDRESS):
+            rally.auth_limit(caller())
+        with self.assertRaises(HTTPException) as too_many:
+            rally.auth_limit(caller())
+        self.assertEqual(too_many.exception.status_code, 429)
+        rally._auth_calls.clear()
+        # Behind a proxy the address is the entry our proxy added, not what the caller typed first.
+        self.assertEqual(rally.client_address(caller("1.1.1.1, 203.0.113.7")), "10.0.0.9")
+        self.addCleanup(setattr, rally, "PROXY_HOPS", rally.PROXY_HOPS)
+        rally.PROXY_HOPS = 1
+        self.assertEqual(rally.client_address(caller("1.1.1.1, 203.0.113.7")), "203.0.113.7")
+        self.assertEqual(rally.client_address(caller()), "10.0.0.9")
+
+        # A name can't smuggle a line break into an e-mail subject.
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            rally.ProfileUpdateRequest(name="Eve\nBcc: everyone@example.com")
+
+        # Another club's match looks like no match at all.
+        round_id = self.open_round().id
+        for user in self.users[1:3]:
+            rally.sign_up_for_round(round_id, user, self.conn)
+        pairing = rally.draw_round_now(round_id, self.admin, self.conn).pairings[0]
+        match = rally.create_match(rally.MatchCreateRequest(pairing_id=pairing.id, sets=won_3_0()), self.users[1], self.conn)
+        elsewhere = self.conn.execute("INSERT INTO venues (name, slug, enabled_sports, created_at) VALUES ('Other', 'other', '[]', ?)",
+                                      (rally.iso(rally.now_utc()),)).lastrowid
+        stranger = self.conn.execute("INSERT INTO users (name, email, venue_id, created_at) VALUES ('S', 's@example.com', ?, ?)",
+                                     (elsewhere, rally.iso(rally.now_utc()))).lastrowid
+        stranger = self.conn.execute("SELECT * FROM users WHERE id = ?", (stranger,)).fetchone()
+        with self.assertRaises(HTTPException) as hidden:
+            rally.confirm_match(match.id, stranger, self.conn)
+        self.assertEqual(hidden.exception.status_code, 404)
+
     def test_admin_moves_deadlines_voids_a_result_and_players_get_mail(self):
         sent = self.catch_mail()
 
