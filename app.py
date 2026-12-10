@@ -98,6 +98,14 @@ MAIL_FROM = os.environ.get("RALLY_MAIL_FROM", SMTP_USER or "")
 MAIL_ON = bool((RESEND_API_KEY or SMTP_HOST) and MAIL_FROM and PUBLIC_URL)
 VERIFY_LINK_HOURS = 48
 RESET_LINK_MINUTES = 60
+# An account whose e-mail was never confirmed is deleted after this many days.
+UNVERIFIED_KEEP_DAYS = 7
+
+# Who answers for the players' personal data. The app's privacy page shows these (GET /meta),
+# so a public deployment has to set them.
+CONTROLLER = os.environ.get("RALLY_CONTROLLER")            # name and address of the club or person running this
+PRIVACY_CONTACT = os.environ.get("RALLY_PRIVACY_CONTACT")  # an e-mail address players can write to
+PROCESSORS = os.environ.get("RALLY_PROCESSORS")            # e.g. "Railway (hosting, USA), Resend (e-mail, USA)"
 
 # Logging in to one e-mail is refused after this many wrong passwords within the window.
 LOGIN_MAX_FAILURES = 8
@@ -184,7 +192,8 @@ CREATE TABLE IF NOT EXISTS users (
     phone TEXT,
     venue_id INTEGER REFERENCES venues(id),
     role TEXT NOT NULL DEFAULT 'player',
-    removed_at TEXT,                  -- set when the admin removes the player; the row stays for history
+    removed_at TEXT,                  -- set by erase_user(): the row stays for matches to point at, the person is gone from it
+    notify INTEGER NOT NULL DEFAULT 1, -- 0 = the player switched off the league's notification e-mails
     lang TEXT NOT NULL DEFAULT 'cs',  -- language of the e-mails sent to this user: 'cs' | 'en'
     email_verified_at TEXT,           -- NULL until the link in the confirmation e-mail is opened
     UNIQUE(email, venue_id)           -- same email may register at different venues
@@ -390,6 +399,7 @@ def init_db() -> None:
         # After the rebuild above, which only copies the columns it knows.
         _ensure_column(conn, "users", "removed_at", "TEXT")
         _ensure_column(conn, "users", "lang", "TEXT NOT NULL DEFAULT 'cs'")
+        _ensure_column(conn, "users", "notify", "INTEGER NOT NULL DEFAULT 1")
         if _ensure_column(conn, "users", "email_verified_at", "TEXT"):
             # Accounts from before confirmation existed are not asked to confirm.
             conn.execute("UPDATE users SET email_verified_at = created_at")
@@ -521,12 +531,15 @@ def day_in(lang: str, iso_string: str) -> str:
 
 def mail_users(conn: sqlite3.Connection, user_ids, key: str, **values) -> None:
     """Sends the MAILS[key] message to each of the users in their own language. A value named
-    *_day is a stored deadline and `sport` a sport's key; both are put into that language."""
+    *_day is a stored deadline and `sport` a sport's key; both are put into that language.
+    News about the league skips players who switched it off (users.notify); the links for
+    confirming an address and resetting a password are always sent."""
     ids = [user_id for user_id in user_ids if user_id]
     if not ids:
         return
+    wanted = "" if key in ("verify", "reset") else "AND notify = 1 "
     rows = conn.execute(
-        f"SELECT email, lang FROM users WHERE removed_at IS NULL AND id IN ({','.join('?' * len(ids))})", ids
+        f"SELECT email, lang FROM users WHERE removed_at IS NULL {wanted}AND id IN ({','.join('?' * len(ids))})", ids
     ).fetchall()
     messages = []
     for row in rows:
@@ -757,7 +770,26 @@ def sweep_expired(conn: sqlite3.Connection) -> int:
     advance_rounds(conn)
     conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (iso(now_utc()),))
     conn.execute("DELETE FROM email_tokens WHERE expires_at <= ?", (iso(now_utc()),))
+    purge_unconfirmed(conn)
     return len(rows)
+
+
+def purge_unconfirmed(conn: sqlite3.Connection) -> None:
+    """Deletes accounts whose e-mail was never confirmed, e.g. somebody typed an address that
+    isn't theirs. Such an account never got a session, so nothing in the league points at it.
+    A club whose founder never confirmed goes with them."""
+    if not MAIL_ON:
+        return
+    stale = conn.execute(
+        "SELECT id, venue_id FROM users WHERE email_verified_at IS NULL AND removed_at IS NULL AND created_at <= ?",
+        (iso(now_utc() - timedelta(days=UNVERIFIED_KEEP_DAYS)),),
+    ).fetchall()
+    for row in stale:
+        for table in ("ratings", "email_tokens", "sessions"):
+            conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (row["id"],))
+        conn.execute("DELETE FROM users WHERE id = ?", (row["id"],))
+        if not conn.execute("SELECT 1 FROM users WHERE venue_id = ?", (row["venue_id"],)).fetchone():
+            conn.execute("DELETE FROM venues WHERE id = ?", (row["venue_id"],))
 
 
 # --------------------------------------------------------------------------
@@ -1145,7 +1177,15 @@ class PasswordResetRequest(TokenRequest):
 
 
 class ProfileUpdateRequest(BaseModel):
-    lang: Lang
+    """Only the fields that are sent change."""
+    lang: Optional[Lang] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    phone: Optional[str] = Field(default=None, max_length=30)   # "" removes the number
+    notify: Optional[bool] = None
+
+
+class PasswordRequest(BaseModel):
+    current_password: str
 
 
 class LoginRequest(BaseModel):
@@ -1154,8 +1194,7 @@ class LoginRequest(BaseModel):
     venue_id: Optional[int] = None   # disambiguates when the same email exists at multiple venues
 
 
-class PasswordChangeRequest(BaseModel):
-    current_password: str
+class PasswordChangeRequest(PasswordRequest):
     new_password: str = Field(min_length=8, max_length=200)
 
 
@@ -1184,6 +1223,8 @@ class UserOut(BaseModel):
     created_at: str
     lang: str
     email_verified: bool
+    phone: Optional[str]
+    notify: bool
 
 
 class VenueOut(BaseModel):
@@ -1387,6 +1428,7 @@ def row_to_user_out(row: sqlite3.Row) -> UserOut:
         id=row["id"], name=row["name"], email=row["email"],
         role=row["role"], venue_id=row["venue_id"], created_at=row["created_at"],
         lang=row["lang"], email_verified=bool(row["email_verified_at"]),
+        phone=row["phone"], notify=bool(row["notify"]),
     )
 
 
@@ -1419,7 +1461,8 @@ def start_account(conn: sqlite3.Connection, user_id: int) -> LoginResponse:
 @app.get("/meta")
 def meta():
     """What the sign-in page needs to know before anybody is signed in."""
-    return {"mail": MAIL_ON, "venue_signup": VENUE_SIGNUP_OPEN}
+    return {"mail": MAIL_ON, "venue_signup": VENUE_SIGNUP_OPEN,
+            "controller": CONTROLLER, "privacy_contact": PRIVACY_CONTACT, "processors": PROCESSORS}
 
 
 # ---- venues ----
@@ -1539,10 +1582,14 @@ def login(body: LoginRequest, conn: sqlite3.Connection = Depends(db_dep)):
         return LoginResponse(choose_venue=True, venues=venues)
 
     row = matches[0]
-    if MAIL_ON and not row["email_verified_at"]:
-        # Not an error response: an exception would roll the new link back out of the database.
-        send_link(conn, row, "verify")
-        return LoginResponse(verify_email=True)
+    if not row["email_verified_at"]:
+        if MAIL_ON:
+            # Not an error response: an exception would roll the new link back out of the database.
+            send_link(conn, row, "verify")
+            return LoginResponse(verify_email=True)
+        # Mail was switched off since they registered: nothing left to confirm with, so they
+        # count as confirmed (and purge_unconfirmed() must not take a playing account).
+        conn.execute("UPDATE users SET email_verified_at = ? WHERE id = ?", (iso(now_utc()), row["id"]))
     token, expires_at = create_session(conn, row["id"])
     return LoginResponse(token=token, expires_at=expires_at, user=row_to_user_out(row))
 
@@ -1611,8 +1658,59 @@ def list_users(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connecti
 
 @app.patch("/users/me", status_code=204)
 def update_profile(body: ProfileUpdateRequest, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    """The app tells the server which language the user reads it in; e-mails then use it."""
-    conn.execute("UPDATE users SET lang = ? WHERE id = ?", (body.lang, user["id"]))
+    """The player corrects their own name and phone and switches the league's e-mails on or
+    off. The app also sends the language the user reads it in; e-mails then use it."""
+    # ponytail: the e-mail address can't be changed here, since a new one would have to be
+    # confirmed before it replaces the old. Until then the operator changes it in the database.
+    changes = body.model_dump(exclude_unset=True, exclude_none=True)
+    if "phone" in changes:
+        changes["phone"] = changes["phone"].strip() or None
+    for column, value in changes.items():   # column names come from the model, not from the request
+        conn.execute(f"UPDATE users SET {column} = ? WHERE id = ?", (value, user["id"]))
+
+
+@app.get("/users/me/export")
+def export_my_data(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """Everything the app keeps about the signed-in player, as JSON they can take elsewhere
+    (GDPR: right of access and to data portability)."""
+    me = user["id"]
+    names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM users WHERE venue_id = ?", (user["venue_id"],))}
+    matches = conn.execute("SELECT * FROM matches WHERE reporter_id = ? OR opponent_id = ? ORDER BY id", (me, me)).fetchall()
+    return {
+        "account": {
+            **{k: user[k] for k in ("name", "email", "phone", "lang", "role", "created_at", "email_verified_at")},
+            "notify": bool(user["notify"]),
+        },
+        "club": conn.execute("SELECT name FROM venues WHERE id = ?", (user["venue_id"],)).fetchone()["name"],
+        "ratings": [dict(r) for r in conn.execute(
+            "SELECT sport, rating, matches_played, updated_at FROM ratings WHERE user_id = ? ORDER BY sport", (me,))],
+        "round_signups": [dict(r) for r in conn.execute(
+            "SELECT rounds.sport, rounds.number AS round, round_signups.created_at FROM round_signups "
+            "JOIN rounds ON rounds.id = round_signups.round_id WHERE round_signups.user_id = ? ORDER BY round_signups.created_at",
+            (me,))],
+        "matches": [{
+            "sport": m["sport"], "entered_at": m["created_at"], "status": m["status"],
+            "opponent": names.get(m["opponent_id"] if m["reporter_id"] == me else m["reporter_id"]),
+            "entered_by_me": m["reporter_id"] == me, "won": m["winner_id"] == me,
+            # points of each set, the player who entered the result first
+            "sets": [[s["reporter_points"], s["opponent_points"]] for s in json.loads(m["sets_json"])],
+            "rating_before": m["rating_winner_before" if m["winner_id"] == me else "rating_loser_before"],
+            "rating_after": m["rating_winner_after" if m["winner_id"] == me else "rating_loser_after"],
+        } for m in matches],
+    }
+
+
+@app.post("/users/me/delete", status_code=204)
+def delete_my_account(body: PasswordRequest, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
+    """The player deletes their own account (GDPR: right to erasure). Asks for the password
+    again, because it can't be undone."""
+    if not user["password_hash"] or not verify_password(body.current_password, user["password_hash"]):
+        raise HTTPException(403, "The current password is wrong")
+    if user["role"] == "admin":
+        # ponytail: a club has one admin and no way to hand the role over, so the admin's
+        # account is deleted by the operator. Add "make admin" and allow it here when needed.
+        raise HTTPException(409, "The club's admin can't delete their account in the app. Write to the address on the privacy page.")
+    erase_user(conn, user)
 
 
 @app.post("/users/me/password", status_code=204)
@@ -1641,7 +1739,7 @@ def list_members(user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connec
 @app.post("/users/{user_id}/temporary-password")
 def set_temporary_password(user_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
     """For a player who forgot theirs: the admin gets a new random password to pass on, and the
-    player is signed out everywhere. The app has no "forgot password" e-mail."""
+    player is signed out everywhere. The way back in that needs no e-mail."""
     member = other_member(conn, user, user_id)
     password = secrets.token_urlsafe(9)
     conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), member["id"]))
@@ -1651,18 +1749,36 @@ def set_temporary_password(user_id: int, user: sqlite3.Row = Depends(current_use
 
 @app.delete("/users/{user_id}", status_code=204)
 def remove_member(user_id: int, user: sqlite3.Row = Depends(current_user), conn: sqlite3.Connection = Depends(db_dep)):
-    """Takes a player out of the club: they can no longer sign in, leave the table and any
-    signup that is still open. Their played matches stay, so other players' history and ratings
-    don't change. Matches they were still due to play simply go unplayed."""
+    """The admin takes a player out of the club; same as the player deleting their account."""
+    erase_user(conn, other_member(conn, user, user_id))
+
+
+ERASED_NAME = {"cs": "Bývalý hráč", "en": "Former player"}
+
+
+def erase_user(conn: sqlite3.Connection, user: sqlite3.Row) -> None:
+    """Deletes everything that says who the player was: name, e-mail, phone, password,
+    sessions and links. The row itself stays, because matches point at it: other players keep
+    their results and ratings, only against a "former player". They leave the table and any
+    signup that is still open; matches they were still due to play go unplayed. The e-mail
+    address is free to register again."""
     # ponytail: in a knockout an unplayed match puts both players out, so removing somebody
     # mid-bracket costs their opponent the round. Void that pairing into a bye if it happens.
-    member = other_member(conn, user, user_id)
-    conn.execute("UPDATE users SET removed_at = ? WHERE id = ?", (iso(now_utc()), member["id"]))
-    conn.execute("DELETE FROM sessions WHERE user_id = ?", (member["id"],))
+    # ponytail: the placeholder name is stored in the leaving player's language and shown to
+    # everybody as it is. Send a flag and let the frontend translate if clubs mix languages.
+    conn.execute(
+        "UPDATE users SET name = ?, email = ?, phone = NULL, password_hash = NULL, provider_user_id = NULL, "
+        "removed_at = ? WHERE id = ?",
+        (ERASED_NAME.get(user["lang"], ERASED_NAME["en"]), f"erased-{user['id']}@erased.invalid", iso(now_utc()), user["id"]),
+    )
+    conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+    conn.execute("DELETE FROM email_tokens WHERE user_id = ?", (user["id"],))
     conn.execute(
         "DELETE FROM round_signups WHERE user_id = ? AND round_id IN (SELECT id FROM rounds WHERE status = 'signup')",
-        (member["id"],),
+        (user["id"],),
     )
+    for memory in (_login_failures, _reset_mails):
+        memory.pop(user["email"].lower(), None)
 
 
 def _profile(conn: sqlite3.Connection, user_row: sqlite3.Row) -> UserProfileOut:

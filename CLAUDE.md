@@ -134,8 +134,7 @@ registered at all.
 
 The admin's tools exist to fix what real life breaks, and each is one endpoint:
 `POST /users/{id}/temporary-password` (the app has no "forgot password" e-mail; the player then
-changes it via `POST /users/me/password`), `DELETE /users/{id}` (sets `users.removed_at`: the row
-stays so match history keeps its names, but the player can't sign in and leaves the table),
+changes it via `POST /users/me/password`), `DELETE /users/{id}` (erases the player, see "Personal data" below),
 `PATCH /league/rounds/{id}` (move deadlines), `DELETE /league/rounds/{id}/signups/{user_id}` and
 `POST /matches/{id}/void` (undoes a confirmed result's rating change and reopens the pairing).
 
@@ -162,6 +161,29 @@ With mail on:
 Links are one-time rows in `email_tokens` (only a hash is stored). Every text in `MAILS` exists
 in Czech and English; each user gets `users.lang`, which the frontend keeps equal to the
 language the user reads the app in (`PATCH /users/me`).
+
+### Personal data (GDPR)
+
+The app is meant to run for EU clubs, so anything new that stores or sends personal data has to
+keep these working, and has to be added to the privacy text:
+
+- **Privacy page** (`/privacy`, open without signing in): the text lives in `web/lib/privacy.js`
+  in Czech and English. Who the controller is comes from the deployment: `RALLY_CONTROLLER`,
+  `RALLY_PRIVACY_CONTACT`, `RALLY_PROCESSORS` (served by `GET /meta`). A public deployment must
+  set them. The legal grounds are the service itself and legitimate interest, so there is no
+  consent checkbox and, with only the session token in `localStorage`, no cookie banner.
+- **Erasure**: `erase_user()` is the one way an account ends, for the admin's
+  `DELETE /users/{id}` and the player's own `POST /users/me/delete` (asks for the password). It
+  wipes name, e-mail, phone, password, sessions and links and sets `users.removed_at`; the row
+  stays only so matches still have something to point at.
+- **Access and portability**: `GET /users/me/export` returns everything kept about the player.
+- **Correction and objection**: `PATCH /users/me` changes name and phone and sets
+  `users.notify`; `mail_users()` skips league news for players who switched it off (the
+  confirmation and reset links are always sent).
+- **Storage limit**: `purge_unconfirmed()` (in the sweep) deletes accounts whose e-mail was not
+  confirmed within `UNVERIFIED_KEEP_DAYS`; expired sessions and links are deleted there too.
+
+The frontend puts all of the player's side into one sheet, `AccountModal` ("My account").
 
 ### Frontend
 

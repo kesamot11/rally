@@ -328,6 +328,75 @@ class RoundFlowTest(unittest.TestCase):
         self.assertEqual(locked.exception.status_code, 429)
         rally._login_failures.clear()
 
+    def test_a_player_corrects_exports_and_deletes_their_own_data(self):
+        code = rally.renew_invite_code(self.admin, self.conn).invite_code
+        join = lambda: rally.register(
+            rally.RegisterRequest(invite_code=code, name="Nwe Player", email="new@example.com", password="first-password", phone="123"),
+            self.conn,
+        )
+        me = lambda: self.conn.execute("SELECT * FROM users WHERE id = ?", (new_id,)).fetchone()
+        new_id = join().user.id
+
+        # Correcting: only what is sent changes, and an empty phone removes the number.
+        rally.update_profile(rally.ProfileUpdateRequest(name="New Player", phone=" "), me(), self.conn)
+        self.assertEqual((me()["name"], me()["phone"], me()["lang"]), ("New Player", None, "cs"))
+
+        # Switching the league's e-mails off stops the news, not the password link.
+        sent = self.catch_mail()
+        rally.update_profile(rally.ProfileUpdateRequest(notify=False), me(), self.conn)
+        rally.mail_users(self.conn, [new_id, self.users[1]["id"]], "round_open", n=1, sport="squash",
+                         signup_day=rally.iso(rally.now_utc()), play_day=rally.iso(rally.now_utc()))
+        self.assertEqual([to for to, _, _ in sent.pop()], ["player1@example.com"])
+        rally.send_link(self.conn, me(), "reset")
+        self.assertEqual([to for to, _, _ in sent.pop()], ["new@example.com"])
+
+        # The export holds the account and the matches, with the opponent's name only.
+        round_id = self.open_round().id
+        for user in (me(), self.users[1]):
+            rally.sign_up_for_round(round_id, user, self.conn)
+        pairing = rally.draw_round_now(round_id, self.admin, self.conn).pairings[0]
+        match = rally.create_match(
+            rally.MatchCreateRequest(pairing_id=pairing.id, sets=won_3_0()), me(), self.conn)
+        rally.confirm_match(match.id, self.users[1], self.conn)
+        export = rally.export_my_data(me(), self.conn)
+        self.assertEqual(export["account"]["email"], "new@example.com")
+        self.assertEqual([(m["opponent"], m["won"], m["sets"][0]) for m in export["matches"]], [("Player 1", True, [11, 5])])
+        self.assertNotIn("player1@example.com", json.dumps(export))
+        self.assertNotIn("password", json.dumps(export))
+
+        # Deleting needs the password; the club's admin can't do it in the app.
+        delete = lambda user, password: rally.delete_my_account(rally.PasswordRequest(current_password=password), user, self.conn)
+        with self.assertRaises(HTTPException) as wrong:
+            delete(me(), "guess")
+        self.assertEqual(wrong.exception.status_code, 403)
+        self.conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (rally.hash_password("admin-password"), self.admin["id"]))
+        admin = self.conn.execute("SELECT * FROM users WHERE id = ?", (self.admin["id"],)).fetchone()
+        with self.assertRaises(HTTPException) as admins_cannot:
+            delete(admin, "admin-password")
+        self.assertEqual(admins_cannot.exception.status_code, 409)
+
+        # Deleted: nothing identifying is left, the opponent keeps the result, the address is free again.
+        token = rally.login(rally.LoginRequest(email="new@example.com", password="first-password"), self.conn).token
+        delete(me(), "first-password")
+        gone = dict(me())
+        self.assertEqual((gone["name"], gone["phone"], gone["password_hash"]), ("Bývalý hráč", None, None))
+        self.assertNotIn("new@example.com", json.dumps(gone))
+        with self.assertRaises(HTTPException):
+            rally.current_user(f"Bearer {token}", self.conn)
+        theirs = rally.export_my_data(self.users[1], self.conn)["matches"]
+        self.assertEqual([(m["opponent"], m["won"]) for m in theirs], [("Bývalý hráč", False)])
+        self.assertTrue(join().verify_email)      # mail is on by now: a new account, waiting to be confirmed
+
+        # An account whose e-mail is never confirmed is thrown away after a week.
+        unconfirmed = self.conn.execute(
+            "INSERT INTO users (name, email, venue_id, created_at) VALUES ('Typo', 'typo@example.com', ?, ?)",
+            (self.admin["venue_id"], rally.iso(rally.now_utc() - timedelta(days=rally.UNVERIFIED_KEEP_DAYS + 1))),
+        ).lastrowid
+        rally.ensure_ratings_rows(self.conn, unconfirmed)
+        rally.sweep_expired(self.conn)
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM users WHERE id = ?", (unconfirmed,)).fetchone())
+        self.assertTrue(self.conn.execute("SELECT 1 FROM users WHERE email = 'new@example.com'").fetchone())   # still has time
+
     def test_admin_moves_deadlines_voids_a_result_and_players_get_mail(self):
         sent = self.catch_mail()
 

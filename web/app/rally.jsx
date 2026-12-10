@@ -4,7 +4,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { api } from '../lib/api';
-import { tr, translateApiError } from '../lib/i18n';
+import { tie, tr, translateApiError } from '../lib/i18n';
+import { privacyText } from '../lib/privacy';
 import { BLANK_SET, pickSet, setFilled, setsWon } from '../lib/sets';
 
 const SPORTS = ['squash', 'badminton', 'table_tennis'];
@@ -22,6 +23,7 @@ const ICONS = {
   moon: '<path d="M20 14.500A8 8 0 0 1 9.500 4a8 8 0 1 0 10.500 10.500z"/>',
   logout: '<path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 8l4 4-4 4M19 12H9"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16 7l3 3M14 9l2 2"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4.500 20.500a7.500 7.500 0 0 1 15 0"/>',
   pin: '<path d="M12 21s7-6.200 7-11.500A7 7 0 0 0 5 9.500C5 14.800 12 21 12 21z"/><circle cx="12" cy="9.500" r="2.500"/>',
 };
 function Ic({ name, size = 20 }) {
@@ -124,6 +126,7 @@ export default function Rally() {
   const [message, setMessage] = useState(null);
   const [reporting, setReporting] = useState(null);
   const [newPassword, setNewPassword] = useState(false);
+  const [account, setAccount] = useState(false);
   // What the server offers before anybody is signed in (GET /meta).
   const [meta, setMeta] = useState({ mail: false, venue_signup: true });
   const [reload, setReload] = useState(0);
@@ -188,23 +191,28 @@ export default function Rally() {
       throw error;
     }
   };
+  const leave = () => {
+    localStorage.removeItem(TOKEN_KEY);
+    setSession(null); setMenu(false); setTodo(0); setAccount(false);
+    router.push('/auth/players');
+  };
   const logout = () => {
     // The server forgets the session too; if that call fails it expires on its own.
     request('/auth/logout', { method: 'POST' }).catch(() => {});
-    localStorage.removeItem(TOKEN_KEY);
-    setSession(null); setMenu(false); setTodo(0);
-    router.push('/auth/players');
+    leave();
   };
 
   const route = pathname.split('/')[1] || 'league';
+  // The privacy page is open to everybody, signed in or not.
+  const privacy = route === 'privacy';
   const requestedView = ['league', 'standings', 'history', 'settings'].includes(route) ? route : 'league';
   const view = session && requestedView === 'settings' && session.me.role !== 'admin' ? 'league' : requestedView;
   useEffect(() => {
-    if (!ready || !session) return;
+    if (!ready || !session || privacy) return;
     if (route === 'auth' || route !== requestedView || view !== requestedView) {
       router.replace('/league');
     }
-  }, [ready, session, route, requestedView, view, router]);
+  }, [ready, session, privacy, route, requestedView, view, router]);
 
   return <>
     <div className="toasts" aria-live="polite">
@@ -215,7 +223,7 @@ export default function Rally() {
       {session && <span className="club">{session.venue.name}</span>}
       {session && <nav className="tabs">
         {NAV.filter(([name]) => name !== 'settings' || session.me.role === 'admin')
-          .map(([name, key]) => <Link key={name} href={`/${name}`} className={view === name ? 'on' : ''}>
+          .map(([name, key]) => <Link key={name} href={`/${name}`} className={view === name && !privacy ? 'on' : ''}>
             {T(key)}
             {name === 'league' && todo > 0 && <i className="tab-dot" aria-label={plural(T, lang, 'to_confirm', todo)} />}
           </Link>)}
@@ -234,18 +242,21 @@ export default function Rally() {
               <button type="button" className={theme === 'light' ? 'on' : ''} onClick={() => changeTheme('light')} aria-label={T('pref_light')}><Ic name="sun" size={16} /></button>
               <button type="button" className={theme === 'dark' ? 'on' : ''} onClick={() => changeTheme('dark')} aria-label={T('pref_dark')}><Ic name="moon" size={16} /></button>
             </div></div>
+            <button type="button" className="menu-item" onClick={() => { setMenu(false); setAccount(true); }}><Ic name="user" size={18} />{T('btn_account')}</button>
             <button type="button" className="menu-item" onClick={() => { setMenu(false); setNewPassword(true); }}><Ic name="key" size={18} />{T('btn_change_password')}</button>
             <button type="button" className="menu-item" onClick={logout}><Ic name="logout" size={18} />{T('btn_logout')}</button>
           </div></>}
       </div>}
     </div></header>
     <main id="app">
-      {!ready ? null : !session ? <Auth club={pathname === '/auth/club'} route={pathname} meta={meta} request={request} login={login} T={T} lang={lang} theme={theme} changeLang={changeLang} changeTheme={changeTheme} /> :
+      {!ready ? null : privacy ? <Privacy meta={meta} session={session} T={T} lang={lang} /> : !session ? <Auth club={pathname === '/auth/club'} route={pathname} meta={meta} request={request} login={login} T={T} lang={lang} theme={theme} changeLang={changeLang} changeTheme={changeTheme} /> :
         view === 'league' ? <League key={reload} session={session} request={request} refreshMe={refreshMe} T={T} lang={lang} fail={fail} notify={notify} report={setReporting} setTodo={setTodo} /> :
         view === 'standings' ? <Standings session={session} request={request} T={T} lang={lang} fail={fail} /> :
         view === 'history' ? <History session={session} request={request} T={T} lang={lang} fail={fail} notify={notify} /> :
         view === 'settings' ? <Settings session={session} request={request} T={T} lang={lang} fail={fail} notify={notify} updateVenue={updateVenue} /> : null}
     </main>
+    {account && session && <AccountModal session={session} meta={meta} request={request} refreshMe={refreshMe} T={T} lang={lang} notify={notify}
+      onClose={() => setAccount(false)} onDeleted={() => { leave(); notify(T('toast_account_deleted')); }} />}
     {newPassword && session && <PasswordModal request={request} T={T} lang={lang} notify={notify} onClose={() => setNewPassword(false)} />}
     {reporting && session && <MatchModal pairing={reporting} request={request} T={T} lang={lang} onClose={() => setReporting(null)} onSaved={() => setReload((n) => n + 1)} />}
   </>;
@@ -393,7 +404,7 @@ function Auth({ club, route, meta, request, login, T, lang, theme, changeLang, c
         </div></label>
         <button type="button" className="btn btn-s btn-line" onClick={useLocation}><Ic name="pin" size={16} />{T('btn_use_location')}</button>
         {locationStatus && <p className="form-hint">{locationStatus}</p>}</>}
-        <p className="form-hint">{T('privacy_note')}</p>
+        <p className="form-hint">{T('privacy_note')} <Link className="link" href="/privacy" target="_blank">{T('privacy_link')}</Link></p>
         {error && <p className="form-error">{error}</p>}
         <button className="btn btn-ink btn-wide" type="submit">{T(club ? 'btn_register_venue' : 'btn_join_venue')}</button>
       </form>}
@@ -406,6 +417,7 @@ function Auth({ club, route, meta, request, login, T, lang, theme, changeLang, c
       <p className="auth-foot">
         <button type="button" onClick={() => changeLang(lang === 'cs' ? 'en' : 'cs')}>{lang === 'cs' ? 'English' : 'Česky'}</button>
         <button type="button" onClick={() => changeTheme(theme === 'dark' ? 'light' : 'dark')}>{T(theme === 'dark' ? 'pref_light' : 'pref_dark')}</button>
+        <Link href="/privacy">{T('privacy_title')}</Link>
       </p>
   </div></div><AuthArt T={T} lang={lang} /></section>;
 }
@@ -1084,6 +1096,83 @@ function Settings({ session, request, T, lang, fail, notify, updateVenue }) {
       </div></aside>
     </div>
   </section>;
+}
+
+// ---------------------------------------------------------------- privacy page
+
+function Privacy({ meta, session, T, lang }) {
+  const show = lang === 'cs' ? tie : (text) => text;
+  return <section className="page prose">
+    <h1 className="title">{T('privacy_title')}</h1>
+    {privacyText(lang, meta).map(([heading, paragraphs]) => <div key={heading}>
+      <h2 className="sub-title">{heading}</h2>
+      {paragraphs.map((text) => <p key={text}>{show(text)}</p>)}
+    </div>)}
+    {!session && <p><Link className="link" href="/auth/players">{T('btn_back_login')}</Link></p>}
+  </section>;
+}
+
+// ---------------------------------------------------------------- my account
+
+// Where a player uses their rights over their own data: correct it, take a copy, stop the
+// league's e-mails, delete the account.
+function AccountModal({ session, meta, request, refreshMe, T, lang, notify, onClose, onDeleted }) {
+  const [error, setError] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const attempt = async (run) => {
+    setError('');
+    try { await run(); } catch (err) { setError(translateApiError(lang, err.message)); }
+  };
+  const save = (event) => {
+    event.preventDefault();
+    const values = formValues(event);
+    attempt(async () => {
+      await request('/users/me', { method: 'PATCH', body: { name: values.name, phone: values.phone, ...(meta.mail ? { notify: !!values.notify } : {}) } });
+      await refreshMe();
+      notify(T('toast_account_saved')); onClose();
+    });
+  };
+  const download = () => attempt(async () => {
+    const data = await request('/users/me/export');
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+    Object.assign(document.createElement('a'), { href: url, download: 'rally-data.json' }).click();
+    URL.revokeObjectURL(url);
+  });
+  const remove = (event) => {
+    event.preventDefault();
+    const password = formValues(event).password;
+    attempt(async () => {
+      await request('/users/me/delete', { method: 'POST', body: { current_password: password } });
+      onDeleted();
+    });
+  };
+  return <div className="scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="sheet" role="dialog" aria-modal="true" aria-label={T('btn_account')}>
+      <button type="button" className="sheet-close" onClick={onClose} aria-label={T('modal_close')}><Ic name="x" size={20} /></button>
+      {deleting ? <form className="form" onSubmit={remove}>
+        <h2 className="sub-title">{T('btn_delete_account')}</h2>
+        <p className="hint">{T('delete_account_hint')}</p>
+        <label><span>{T('label_current_password')}</span><input type="password" name="password" required autoComplete="current-password" /></label>
+        {error && <p className="form-error">{error}</p>}
+        <div className="sheet-acts">
+          <button className="btn btn-ink" type="submit">{T('btn_delete_account')}</button>
+          <button className="btn btn-line" type="button" onClick={() => { setDeleting(false); setError(''); }}>{T('btn_keep')}</button>
+        </div>
+      </form> : <form className="form" onSubmit={save}>
+        <h2 className="sub-title">{T('btn_account')}</h2>
+        <label><span>{T('label_name')}</span><input type="text" name="name" required maxLength={100} defaultValue={session.me.name} autoComplete="name" /></label>
+        <label><span>{T('label_phone')}</span><input type="tel" name="phone" maxLength={30} defaultValue={session.me.phone || ''} autoComplete="tel" /><small>{T('phone_hint')}</small></label>
+        {meta.mail && <label className="tick"><input type="checkbox" name="notify" defaultChecked={session.me.notify} /><span>{T('account_notify')}</span></label>}
+        {error && <p className="form-error">{error}</p>}
+        <button className="btn btn-ink btn-wide" type="submit">{T('btn_save')}</button>
+        <div className="sheet-more">
+          <button type="button" className="link" onClick={download}>{T('btn_export')}</button>
+          <button type="button" className="link" onClick={() => { setDeleting(true); setError(''); }}>{T('btn_delete_account')}</button>
+          <Link className="link" href="/privacy" onClick={onClose}>{T('privacy_link')}</Link>
+        </div>
+      </form>}
+    </div>
+  </div>;
 }
 
 // ---------------------------------------------------------------- change password

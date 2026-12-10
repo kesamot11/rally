@@ -133,6 +133,15 @@ const TRANSLATIONS = {
     invite_code_hint: "Whoever runs your club's league gives it to you.",
     privacy_note: "We keep your name, e-mail and phone. Your e-mail and phone are shown only to the opponent you are drawn against and to your club's admin.",
     btn_change_password: "Change password",
+    privacy_title: "Privacy",
+    privacy_link: "How we handle your data",
+    btn_account: "My account",
+    account_notify: "E-mail me about the league (a new round, the draw, results to confirm)",
+    toast_account_saved: "Saved.",
+    btn_export: "Download my data",
+    btn_delete_account: "Delete my account",
+    delete_account_hint: "Your name, e-mail, phone and password are deleted for good. Your results stay in your opponents' history without your name. Enter your password to confirm.",
+    toast_account_deleted: "Your account is deleted.",
     label_current_password: "Current password",
     label_new_password: "New password",
     toast_password_changed: "Password changed.",
@@ -371,6 +380,15 @@ const TRANSLATIONS = {
     invite_code_hint: "Dostaneš ho od toho, kdo vede ligu ve tvém klubu.",
     privacy_note: "Ukládáme tvoje jméno, e-mail a telefon. E-mail a telefon uvidí jen soupeř, kterého ti appka nalosuje, a správce klubu.",
     btn_change_password: "Změnit heslo",
+    privacy_title: "Ochrana osobních údajů",
+    privacy_link: "Jak zacházíme s tvými údaji",
+    btn_account: "Můj účet",
+    account_notify: "Posílat mi e-maily o lize (nové kolo, los, výsledky k potvrzení)",
+    toast_account_saved: "Uloženo.",
+    btn_export: "Stáhnout moje údaje",
+    btn_delete_account: "Smazat účet",
+    delete_account_hint: "Jméno, e-mail, telefon a heslo se smažou natrvalo. Tvoje výsledky zůstanou soupeřům v historii bez tvého jména. Pro potvrzení zadej heslo.",
+    toast_account_deleted: "Účet je smazaný.",
     label_current_password: "Současné heslo",
     label_new_password: "Nové heslo",
     toast_password_changed: "Heslo změněno.",
@@ -501,6 +519,7 @@ const ERROR_TRANSLATIONS_CS = {
   "Registering new clubs is switched off": "Registrace nových klubů je vypnutá",
   "Too many wrong passwords, try again in a few minutes": "Příliš mnoho špatných hesel, zkus to za pár minut",
   "The current password is wrong": "Současné heslo nesedí",
+  "The club's admin can't delete their account in the app. Write to the address on the privacy page.": "Správce klubu si účet v aplikaci smazat nemůže. Napiš na adresu ze stránky o ochraně údajů.",
   "Player not found": "Hráč nenalezen",
   "You can't do this to your own account": "Na vlastním účtu to udělat nejde",
   "This round is already finished": "Tohle kolo už skončilo",
@@ -530,12 +549,13 @@ export function translateApiError(lang, message) {
 }
 
 
+// Czech typography: a one-letter preposition or conjunction never ends a line, so the space
+// after it is a non-breaking one ("s\u00a0každým", "a\u00a0zapiš").
+export const tie = (text) => text.replace(/(^|[\s(])([aikosuvzAIKOSUVZ]) /g, "$1$2\u00a0");
+
 export function tr(lang, key, vars) {
   const dict = TRANSLATIONS[lang] || TRANSLATIONS.en;
   let result = dict[key] || TRANSLATIONS.en[key] || key;
   for (const [name, value] of Object.entries(vars || {})) result = result.replace(`{${name}}`, value);
-  // Czech typography: a one-letter preposition or conjunction never ends a line, so the space
-  // after it is a non-breaking one ("s\u00a0každým", "a\u00a0zapiš").
-  if (lang === "cs") result = result.replace(/(^|[\s(])([aikosuvzAIKOSUVZ]) /g, "$1$2\u00a0");
-  return result;
+  return lang === "cs" ? tie(result) : result;
 }
